@@ -67,3 +67,13 @@ jobs:
           if ($LASTEXITCODE -eq 0) { Write-Host 'Nothing to commit.'; exit 0 }
           git commit -m "chore: $env:VERSION release files"
           git push origin HEAD:main
+
+  # The release above is created with GITHUB_TOKEN, which never raises a `release` event, so
+  # notify-site.yml's own trigger would not fire — call it directly instead.
+  notify-site:
+    needs: release
+    uses: ./.github/workflows/notify-site.yml
+    with:
+      tag: v${{ inputs.version }}
+    secrets:
+      SITE_DISPATCH_TOKEN: ${{ secrets.SITE_DISPATCH_TOKEN }}
