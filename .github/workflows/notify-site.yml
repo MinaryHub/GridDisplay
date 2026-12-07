@@ -1,0 +1,48 @@
+# Ask minaryhub.github.io to rebuild as soon as a release is published, so the site's
+# "latest version" does not wait for its hourly cron — GitHub delays or drops scheduled runs,
+# and 1.0.19 sat behind a stale 1.0.18 on the site for hours because of it.
+#
+# Two ways in, one per way a release gets made:
+#   - release: published — a release made by hand (tools\release.ps1 -Publish with a personal
+#     gh login). A release created with GITHUB_TOKEN never raises this event, so…
+#   - workflow_call — …release.yml calls this file directly after it publishes.
+#
+# Needs the SITE_DISPATCH_TOKEN secret: a fine-grained PAT scoped to MinaryHub/MinaryHub.github.io
+# with "Contents: Read and write" (what repository_dispatch requires). Without it the job only
+# warns, so a release never fails over the site.
+name: Notify site
+
+on:
+  release:
+    types: [published]
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: false
+    secrets:
+      SITE_DISPATCH_TOKEN:
+        required: false
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send release-published to MinaryHub.github.io
+        env:
+          GH_TOKEN: ${{ secrets.SITE_DISPATCH_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::SITE_DISPATCH_TOKEN is not set; the site will pick up the release on its next scheduled run."
+            exit 0
+          fi
+          gh api repos/MinaryHub/MinaryHub.github.io/dispatches \
+            -f event_type=release-published \
+            -f "client_payload[repo]=$REPO" \
+            -f "client_payload[tag]=$TAG"
+          echo "Site rebuild requested."
