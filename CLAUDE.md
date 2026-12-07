@@ -154,10 +154,16 @@ unhandled. Details that are deliberate, not incidental: events are dispatched on
 bubble on to `document` and `window` (idle detectors listen on all three); there is no
 `mousedown`/`click` in the list, because those would fire the page's own buttons; and
 `SetSuspended` refuses to suspend a keep-alive cell, since that idleness is the very thing being
-prevented. It runs in view mode only — `MainForm.SetInteractive` calls `SetKeepAliveActive`, as
-input mode already carries real activity and synthetic keys would land in the user's typing.
-Known limits: the events are `isTrusted: false`, so a site that checks that is not fooled, and
-`ExecuteScriptAsync` reaches the main frame only, so a dashboard inside an iframe is not covered.
+prevented. It keeps running in input mode: it used to stop on *every* cell whenever any cell
+was zoomed, and since zooming is input mode, a wall left showing one cell full screen let all its
+sessions expire. Now `MainForm.SetInteractive` only marks the worked-in cell (`SetTakingInput`),
+which drops the synthetic events — never the request — while the user has given real input in
+the last 30s (`NativeMethods.IdleTime`), so keys cannot land in their typing. The pulse also
+runs in every child frame (`FrameCreated` → `CoreWebView2Frame.ExecuteScriptAsync`), because
+intranet portals often keep the system and its idle timer in an iframe; the request is HEAD,
+retried as GET when the server refuses HEAD. Known limits: the events are `isTrusted: false`, so
+a site that checks that is not fooled; frames nested inside frames are not reached; and a server
+with an absolute session cap (e.g. 8 hours whatever the activity) cannot be held open from here.
 
 **Surviving a restart's login screen is two more per-cell options.** `CellConfig.KeepSignedIn`
 (off by default) has `CellHost.PersistSessionCookiesAsync` rewrite the profile's *session* cookies
