@@ -1436,9 +1436,10 @@ public sealed class MainForm : Form
         Invalidate();
         PublishHitTestMap();
 
-        // Keep-alive is a view-mode concept: in input mode the user's own activity holds the
-        // session open, and synthetic key events would land in whatever they are typing.
-        foreach (var cell in _cells) cell.SetKeepAliveActive(!on);
+        // Keep-alive goes on in input mode — a zoomed cell is often just left on screen. Only the
+        // cell being worked in is told, so it can keep its synthetic keys out of the user's typing.
+        var working = on ? CellAt(_zoomed) : null;
+        foreach (var cell in _cells) cell.SetTakingInput(cell == working);
 
         if (on)
         {

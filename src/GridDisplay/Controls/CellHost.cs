@@ -22,24 +22,44 @@ public sealed class CellHost : Panel
     private const double MaxZoom = 4.0;
 
     /// <summary>
-    /// One keep-alive pulse. The two logout mechanisms are independent and both need answering:
-    /// synthetic activity events reset a page's own idle timer, and a credentialed no-store
-    /// request stops the server-side session from expiring. Events go to <c>body</c> so they
-    /// bubble on to <c>document</c> and <c>window</c> — idle detectors listen on all three.
-    /// Deliberately no mousedown/click: those would fire the page's own buttons.
+    /// Half of a keep-alive pulse: synthetic activity events reset a page's own (client-side)
+    /// idle timer. Events go to <c>body</c> so they bubble on to <c>document</c> and
+    /// <c>window</c> — idle detectors listen on all three. Deliberately no mousedown/click: those
+    /// would fire the page's own buttons.
     /// </summary>
-    private const string KeepAliveScript = """
+    private const string ActivityScript = """
         (function () {
           var t = document.body || document.documentElement;
           if (!t) return;
           t.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 1, clientY: 1 }));
           t.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'Shift' }));
           t.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: 'Shift' }));
+        })();
+        """;
+
+    /// <summary>
+    /// The other half: a credentialed no-store request stops the server-side session expiring.
+    /// HEAD first, because it is cheap; a server that refuses HEAD (405, or an error page) never
+    /// looked at the session, so the same address is asked again with a plain GET.
+    /// </summary>
+    private const string PingScript = """
+        (function () {
+          if (!/^https?:$/.test(location.protocol)) return;
+          var o = { cache: 'no-store', credentials: 'include' };
           try {
-            fetch(location.href, { method: 'HEAD', cache: 'no-store', credentials: 'include' });
+            fetch(location.href, { method: 'HEAD', cache: o.cache, credentials: o.credentials })
+              .then(function (r) { if (!r.ok) return fetch(location.href, o); })
+              .catch(function () { });
           } catch (e) { }
         })();
         """;
+
+    /// <summary>
+    /// The user counts as present at the keyboard for this long after their last real input.
+    /// Inside that window a cell taking input gets no synthetic keys — they would land in what is
+    /// being typed — and outside it the user has walked away, so the page needs them again.
+    /// </summary>
+    private static readonly TimeSpan PresentWindow = TimeSpan.FromSeconds(30);
 
     private readonly Label _placeholder;
     private readonly System.Windows.Forms.Timer _keepAlive = new();
@@ -68,7 +88,13 @@ public sealed class CellHost : Panel
     private static readonly TimeSpan SignedInLifetime = TimeSpan.FromDays(400);
     private readonly System.Windows.Forms.Timer _cookieTimer = new() { Interval = 5 * 60 * 1000 };
     private int _index;
-    private bool _keepAliveActive = true;
+    /// <summary>This cell is zoomed and receiving the user's keyboard and mouse.</summary>
+    private bool _takingInput;
+    /// <summary>
+    /// Child frames of the current page. An intranet portal often keeps the system — and its
+    /// idle timer — in an iframe or frameset, which the main frame's script cannot reach.
+    /// </summary>
+    private readonly List<CoreWebView2Frame> _frames = new();
 
     /// <summary>
     /// Still-image presentation. A grid of live dashboards spends CPU, GPU and memory redrawing
@@ -355,6 +381,13 @@ public sealed class CellHost : Panel
 
         core.ProcessFailed += (_, e) => OnProcessFailed(e.ProcessFailedKind);
 
+        core.FrameCreated += (_, e) =>
+        {
+            var frame = e.Frame;
+            _frames.Add(frame);
+            frame.Destroyed += (_, _) => _frames.Remove(frame);
+        };
+
         view.ZoomFactorChanged += (_, _) => OnZoomFactorChanged();
         core.NavigationStarting += (_, e) =>
         {
@@ -540,19 +573,17 @@ public sealed class CellHost : Panel
     }
 
     /// <summary>
-    /// Keep-alive runs in view mode only. While the hosted app has the input the user is
-    /// generating real activity anyway, and synthetic key events would collide with typing.
+    /// Marks the one cell the user is working in. Keep-alive keeps running everywhere — it used
+    /// to stop on every cell as soon as any cell was zoomed, and since zooming *is* input mode, a
+    /// wall left showing one cell full screen let every session on it expire. Only the cell being
+    /// worked in holds back its synthetic keys, and only while the user is actually at the
+    /// keyboard; see <see cref="PresentWindow"/>.
     /// </summary>
-    public void SetKeepAliveActive(bool active)
-    {
-        if (_keepAliveActive == active) return;
-        _keepAliveActive = active;
-        SyncKeepAlive();
-    }
+    public void SetTakingInput(bool taking) => _takingInput = taking;
 
     private void SyncKeepAlive()
     {
-        bool on = _keepAliveActive && _webReady && _web is not null
+        bool on = _webReady && _web is not null
                   && Config.Kind == CellKind.Browser && Config.PreventLogout;
         if (!on)
         {
@@ -568,8 +599,18 @@ public sealed class CellHost : Panel
     private void PulseKeepAlive()
     {
         if (_web is null || !_webReady || _suspended) return;
-        try { _ = _web.CoreWebView2.ExecuteScriptAsync(KeepAliveScript); }
+        // The request never collides with typing; the synthetic keys might.
+        bool events = !_takingInput || NativeMethods.IdleTime() >= PresentWindow;
+        var script = events ? ActivityScript + PingScript : PingScript;
+
+        try { _ = _web.CoreWebView2.ExecuteScriptAsync(script); }
         catch { }
+
+        foreach (var frame in _frames.ToArray())
+        {
+            try { _ = frame.ExecuteScriptAsync(script); }
+            catch { _frames.Remove(frame); }
+        }
     }
 
     /// <summary>
@@ -979,6 +1020,7 @@ public sealed class CellHost : Panel
     {
         _keepAlive.Stop();
         _cookieTimer.Stop();
+        _frames.Clear();
         _returnTo = null;
         _stillTimer.Stop();
         _stillGen++;
