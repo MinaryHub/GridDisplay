@@ -45,6 +45,16 @@ public sealed class CellSettingsForm : Form
     private readonly CheckBox _attach = new() { Text = L.T("이미 실행 중인 창을 가져오기", "Take over a window that is already running"), AutoSize = true };
     private readonly CheckBox _closeOnRelease = new() { Text = L.T("셀 해제 시 프로그램 종료", "Close the program when the cell is cleared"), AutoSize = true, Checked = true };
 
+    private readonly Label _zoomHint = new()
+    {
+        Text = L.T("(자동 배율을 끈 경우에만 사용)", "(used only when auto zoom is off)"),
+        ForeColor = SystemColors.GrayText,
+    };
+    private readonly Button _ok;
+    private readonly Button _cancel;
+    private readonly Font _dialogFont;
+    private readonly Font _sectionFont;
+
     private readonly GroupBox _browserBox = new() { Text = L.T("브라우저", "Browser") };
     private readonly GroupBox _programBox = new() { Text = L.T("프로그램", "Program") };
 
@@ -59,46 +69,49 @@ public sealed class CellSettingsForm : Form
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MinimizeBox = false;
         MaximizeBox = false;
-        Font = new Font("Segoe UI", 9f);
+        _dialogFont = new Font("Segoe UI", 9f);
+        Font = _dialogFont;
+        _sectionFont = new Font(_dialogFont, FontStyle.Bold);
         // Every coordinate below is authored at 96 DPI and scaled: the app runs PerMonitorV2, so
         // the font grows with the monitor's scaling and raw pixel bounds would clip the captions.
-        ClientSize = new Size(S(560 + Dx), S(642));
+        ClientSize = new Size(S(560 + Dx), S(586));
 
         int y = S(12);
 
-        var kindBox = new GroupBox { Text = L.T("종류", "Type"), Bounds = new Rectangle(S(12), y, S(536 + Dx), S(56)) };
+        var kindBox = new GroupBox { Text = L.T("종류", "Type"), Bounds = new Rectangle(S(12), y, S(536 + Dx), S(50)) };
         // Browser first: it is what nearly every cell on a wall is, and it is the kind whose
         // fields should already be on screen when the dialog opens. Measured widths rather than
         // fixed columns, so a long caption cannot cover the next radio's glyph.
         int rx = S(16);
         foreach (var rb in new[] { _rbBrowser, _rbProgram, _rbEmpty })
         {
-            rb.Location = new Point(rx, S(24));
+            rb.Location = new Point(rx, S(20));
             rx += rb.PreferredSize.Width + S(20);
         }
         kindBox.Controls.AddRange(new Control[] { _rbBrowser, _rbProgram, _rbEmpty });
         Controls.Add(kindBox);
-        y += S(68);
+        y += S(58);
 
         Controls.Add(new Label { Text = L.T("표시 이름", "Display name"), Bounds = new Rectangle(S(16), y + S(3), S(80 + Dx), S(20)) });
         _title.Bounds = new Rectangle(S(100 + Dx), y, S(448), S(23));
         Controls.Add(_title);
-        y += S(34);
+        y = S(100);
 
         // --- browser ---
         // Four sections in the order a cell is set up: where it points, how it looks, how it
         // stays signed in, how often it reloads. Each starts with a heading and a rule.
-        _browserBox.Bounds = new Rectangle(S(12), y, S(536 + Dx), S(472));
+        _browserBox.Bounds = new Rectangle(S(12), y, S(536 + Dx), S(434));
 
-        AddSection(_browserBox, L.T("주소", "Address"), S(20));
-        _browserBox.Controls.Add(new Label { Text = L.T("주소", "Address"), Bounds = new Rectangle(S(16), S(47), S(80 + Dx), S(20)) });
-        _url.Bounds = new Rectangle(S(100 + Dx), S(44), S(420), S(23));
+        AddSection(_browserBox, L.T("주소", "Address"), S(18));
+        _browserBox.Controls.Add(new Label { Text = L.T("주소", "Address"), Bounds = new Rectangle(S(16), S(43), S(80 + Dx), S(20)) });
+        _url.Bounds = new Rectangle(S(100 + Dx), S(40), S(420), S(23));
+        _url.TextChanged += (_, _) => ShowRememberedUrl();
         _browserBox.Controls.Add(_url);
-        _rememberLast.Location = new Point(S(100 + Dx), S(73));
+        _rememberLast.Location = new Point(S(100 + Dx), S(68));
         _browserBox.Controls.Add(_rememberLast);
-        _lastUrl.Bounds = new Rectangle(S(100 + Dx), S(98), S(330), S(18));
+        _lastUrl.Bounds = new Rectangle(S(100 + Dx), S(93), S(330), S(18));
         _browserBox.Controls.Add(_lastUrl);
-        _resetUrl.Bounds = new Rectangle(S(436 + Dx), S(94), S(84), S(25));
+        _resetUrl.Bounds = new Rectangle(S(436 + Dx), S(89), S(84), S(24));
         _resetUrl.Click += (_, _) =>
         {
             // Forget where it wandered to; the next start goes back to the address above.
@@ -107,74 +120,72 @@ public sealed class CellSettingsForm : Form
         };
         _browserBox.Controls.Add(_resetUrl);
 
-        AddSection(_browserBox, L.T("화면", "View"), S(128));
-        _fitToCell.Location = new Point(S(100 + Dx), S(150));
+        AddSection(_browserBox, L.T("화면", "View"), S(122));
+        _fitToCell.Location = new Point(S(100 + Dx), S(142));
         _browserBox.Controls.Add(_fitToCell);
-        _userZoom.Bounds = new Rectangle(S(320 + Dx), S(152), S(110), S(20));
+        _browserBox.Controls.Add(new Label { Text = L.T("확대 배율", "Zoom"), Bounds = new Rectangle(S(16), S(171), S(80 + Dx), S(20)) });
+        _zoom.Bounds = new Rectangle(S(100 + Dx), S(168), S(74), S(23));
+        _browserBox.Controls.Add(_zoom);
+        _zoomHint.Bounds = new Rectangle(S(182 + Dx), S(171), S(338), S(20));
+        _browserBox.Controls.Add(_zoomHint);
+        _userZoom.TextAlign = ContentAlignment.MiddleLeft;
+        _userZoom.Bounds = new Rectangle(S(182 + Dx), S(171), S(246), S(20));
         _browserBox.Controls.Add(_userZoom);
-        _resetZoom.Bounds = new Rectangle(S(436 + Dx), S(147), S(84), S(25));
+        _resetZoom.Bounds = new Rectangle(S(436 + Dx), S(167), S(84), S(24));
         _resetZoom.Click += (_, _) =>
         {
             _zoomScale = 1.0;
             ShowUserZoom();
         };
         _browserBox.Controls.Add(_resetZoom);
-        _browserBox.Controls.Add(new Label { Text = L.T("확대 배율", "Zoom"), Bounds = new Rectangle(S(16), S(181), S(80 + Dx), S(20)) });
-        _zoom.Bounds = new Rectangle(S(100 + Dx), S(178), S(80), S(23));
-        _browserBox.Controls.Add(_zoom);
-        _browserBox.Controls.Add(new Label
-        {
-            Text = L.T("(자동 배율을 끈 경우에만 사용)", "(used only when auto zoom is off)"),
-            Bounds = new Rectangle(S(188 + Dx), S(181), S(240), S(20)),
-            ForeColor = SystemColors.GrayText,
-        });
+
         // English needs more room for the hint than for the profile name, so the box gives way.
         int profileW = L.Korean ? 180 : 140;
-        _browserBox.Controls.Add(new Label { Text = L.T("프로필", "Profile"), Bounds = new Rectangle(S(16), S(212), S(80 + Dx), S(20)) });
-        _profile.Bounds = new Rectangle(S(100 + Dx), S(209), S(profileW), S(23));
+        _browserBox.Controls.Add(new Label { Text = L.T("프로필", "Profile"), Bounds = new Rectangle(S(16), S(201), S(80 + Dx), S(20)) });
+        _profile.Bounds = new Rectangle(S(100 + Dx), S(198), S(profileW), S(23));
         _browserBox.Controls.Add(_profile);
         int profileHintX = 100 + Dx + profileW + 8;
         _browserBox.Controls.Add(new Label
         {
             Text = L.T("비우면 공용 · 이름이 다르면 다른 계정", "Blank = shared · another name = another account"),
-            Bounds = new Rectangle(S(profileHintX), S(212), S(520 + Dx - profileHintX), S(20)),
+            Bounds = new Rectangle(S(profileHintX), S(201), S(520 + Dx - profileHintX), S(20)),
             ForeColor = SystemColors.GrayText,
         });
 
-        _liveInGrid.Location = new Point(S(100 + Dx), S(238));
+        _liveInGrid.Location = new Point(S(100 + Dx), S(227));
         _browserBox.Controls.Add(_liveInGrid);
 
-        AddSection(_browserBox, L.T("로그인", "Sign-in"), S(270));
-        _keepSignedIn.Location = new Point(S(100 + Dx), S(292));
+        AddSection(_browserBox, L.T("로그인", "Sign-in"), S(254));
+        _keepSignedIn.Location = new Point(S(100 + Dx), S(274));
         _browserBox.Controls.Add(_keepSignedIn);
-        _returnAfterLogin.Location = new Point(S(100 + Dx), S(316));
+        _returnAfterLogin.Location = new Point(S(100 + Dx), S(297));
         _browserBox.Controls.Add(_returnAfterLogin);
-        _preventLogout.Location = new Point(S(100 + Dx), S(340));
+        _preventLogout.Location = new Point(S(100 + Dx), S(320));
         _browserBox.Controls.Add(_preventLogout);
-        _browserBox.Controls.Add(new Label { Text = L.T("확인 주기", "Check every"), Bounds = new Rectangle(S(16), S(369), S(80 + Dx), S(20)) });
-        _keepAliveSeconds.Bounds = new Rectangle(S(100 + Dx), S(366), S(74), S(23));
+        _browserBox.Controls.Add(new Label { Text = L.T("확인 주기", "Check every"), Bounds = new Rectangle(S(16), S(348), S(80 + Dx), S(20)) });
+        _keepAliveSeconds.Bounds = new Rectangle(S(100 + Dx), S(345), S(74), S(23));
         _browserBox.Controls.Add(_keepAliveSeconds);
         _browserBox.Controls.Add(new Label
         {
-            Text = L.T("초 · 보기 모드에서만 동작", "seconds · only in view mode"),
-            Bounds = new Rectangle(S(182 + Dx), S(369), S(240), S(20)),
+            Text = L.T("초 · 확대 중에도 유지 (입력 중 잠시 쉼)", "seconds · stays on when zoomed (pauses keys while typing)"),
+            Bounds = new Rectangle(S(182 + Dx), S(348), S(338), S(20)),
             ForeColor = SystemColors.GrayText,
         });
 
-        AddSection(_browserBox, L.T("새로 고침", "Reload"), S(402));
-        _browserBox.Controls.Add(new Label { Text = L.T("주기", "Every"), Bounds = new Rectangle(S(16), S(431), S(80 + Dx), S(20)) });
-        _refreshMinutes.Bounds = new Rectangle(S(100 + Dx), S(428), S(74), S(23));
+        AddSection(_browserBox, L.T("새로 고침", "Reload"), S(376));
+        _browserBox.Controls.Add(new Label { Text = L.T("주기", "Every"), Bounds = new Rectangle(S(16), S(401), S(80 + Dx), S(20)) });
+        _refreshMinutes.Bounds = new Rectangle(S(100 + Dx), S(398), S(74), S(23));
         _browserBox.Controls.Add(_refreshMinutes);
         _browserBox.Controls.Add(new Label
         {
             Text = L.T("분마다 · 0이면 전체 설정을 따름", "minutes · 0 = use the global setting"),
-            Bounds = new Rectangle(S(182 + Dx), S(431), S(300), S(20)),
+            Bounds = new Rectangle(S(182 + Dx), S(401), S(338), S(20)),
             ForeColor = SystemColors.GrayText,
         });
         Controls.Add(_browserBox);
 
         // --- program (same slot; only one is visible at a time) ---
-        _programBox.Bounds = new Rectangle(S(12), y, S(536 + Dx), S(230));
+        _programBox.Bounds = new Rectangle(S(12), y, S(536 + Dx), S(226));
         _programBox.Controls.Add(new Label { Text = L.T("실행 파일", "Executable"), Bounds = new Rectangle(S(16), S(27), S(80 + Dx), S(20)) });
         _exe.Bounds = new Rectangle(S(100 + Dx), S(24), S(340), S(23));
         _programBox.Controls.Add(_exe);
@@ -206,12 +217,12 @@ public sealed class CellSettingsForm : Form
         _programBox.Controls.Add(_closeOnRelease);
         Controls.Add(_programBox);
 
-        var ok = new Button { Text = L.T("확인", "OK"), DialogResult = DialogResult.OK, Bounds = new Rectangle(S(376 + Dx), S(600), S(84), S(30)) };
-        var cancel = new Button { Text = L.T("취소", "Cancel"), DialogResult = DialogResult.Cancel, Bounds = new Rectangle(S(464 + Dx), S(600), S(84), S(30)) };
-        Controls.Add(ok);
-        Controls.Add(cancel);
-        AcceptButton = ok;
-        CancelButton = cancel;
+        _ok = new Button { Text = L.T("확인", "OK"), DialogResult = DialogResult.OK, Bounds = new Rectangle(S(376 + Dx), S(544), S(84), S(30)) };
+        _cancel = new Button { Text = L.T("취소", "Cancel"), DialogResult = DialogResult.Cancel, Bounds = new Rectangle(S(464 + Dx), S(544), S(84), S(30)) };
+        Controls.Add(_ok);
+        Controls.Add(_cancel);
+        AcceptButton = _ok;
+        CancelButton = _cancel;
 
         _rbEmpty.CheckedChanged += (_, _) => SyncVisibility();
         _rbBrowser.CheckedChanged += (_, _) => SyncVisibility();
@@ -225,12 +236,16 @@ public sealed class CellSettingsForm : Form
 
         LoadFrom(config);
         SyncVisibility();
+        Shown += (_, _) =>
+        {
+            if (_rbBrowser.Checked) { _url.Focus(); _url.SelectAll(); }
+            else if (_rbProgram.Checked) { _exe.Focus(); _exe.SelectAll(); }
+        };
         FormClosing += OnFormClosing;
     }
 
     public CellConfig Result { get; private set; }
 
-    /// <summary>Scale a coordinate authored at 96 DPI to this monitor.</summary>
     /// <summary>
     /// Show where the cell has drifted to, and offer to forget it. Without this the address box
     /// says one thing and the screen shows another, with no hint that the two differ.
@@ -249,7 +264,7 @@ public sealed class CellSettingsForm : Form
     /// <summary>A bold section heading with a rule beside it, inside a group box.</summary>
     private void AddSection(Control parent, string text, int top)
     {
-        var heading = new Label { Text = text, AutoSize = true, Location = new Point(S(16), top), Font = new Font(Font, FontStyle.Bold) };
+        var heading = new Label { Text = text, AutoSize = true, Location = new Point(S(16), top), Font = _sectionFont };
         parent.Controls.Add(heading);
         int x = S(16) + heading.PreferredSize.Width + S(8);
         parent.Controls.Add(new Label
@@ -269,6 +284,7 @@ public sealed class CellSettingsForm : Form
         _userZoom.Text = shown ? L.T($"Ctrl+휠 {_zoomScale * 100:0}%", $"Ctrl+wheel {_zoomScale * 100:0}%") : string.Empty;
         _userZoom.Visible = shown;
         _resetZoom.Visible = shown;
+        _zoomHint.Visible = !shown;
     }
 
     private int S(int logical) => (int)Math.Round(logical * DeviceDpi / 96.0);
@@ -309,6 +325,20 @@ public sealed class CellSettingsForm : Form
     {
         _browserBox.Visible = _rbBrowser.Checked;
         _programBox.Visible = _rbProgram.Checked;
+        int buttonsY = _rbBrowser.Checked ? S(544) : _rbProgram.Checked ? S(336) : S(112);
+        _ok.Location = new Point(S(376 + Dx), buttonsY);
+        _cancel.Location = new Point(S(464 + Dx), buttonsY);
+        ClientSize = new Size(S(560 + Dx), buttonsY + S(42));
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _sectionFont.Dispose();
+            _dialogFont.Dispose();
+        }
+        base.Dispose(disposing);
     }
 
     private void BrowseExecutable()

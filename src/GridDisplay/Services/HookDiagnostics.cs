@@ -44,6 +44,9 @@ public static class HookDiagnostics
     {
         double ms = (Stopwatch.GetTimestamp() - startTimestamp) * 1000.0 / Stopwatch.Frequency;
 
+        long samples, slow;
+        double worstMs;
+        string worstWhat;
         lock (Gate)
         {
             _samples++;
@@ -58,12 +61,17 @@ public static class HookDiagnostics
             var now = DateTime.UtcNow;
             if (now - _lastWriteUtc < WriteInterval) return;
             _lastWriteUtc = now;
+
+            samples = _samples;
+            slow = _slow;
+            worstMs = _worstMs;
+            worstWhat = _worstWhat;
         }
 
         // Record runs inside the hook callback, before it returns, and only when that callback
         // was already slow — so the file I/O (and whatever antivirus adds to it) must not run
         // here, or measuring a stall would lengthen it. The line is built now and written later.
-        var line = $"slow input hook {ms:F1}ms ({what}) · slow so far {_slow} / samples {_samples} · max {_worstMs:F1}ms ({_worstWhat})";
+        var line = $"slow input hook {ms:F1}ms ({what}) · slow so far {slow} / samples {samples} · max {worstMs:F1}ms ({worstWhat})";
         ThreadPool.UnsafeQueueUserWorkItem(static l => Write(l), line, preferLocal: false);
     }
 

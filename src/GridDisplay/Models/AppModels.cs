@@ -370,12 +370,13 @@ public sealed class GridPreset
     }
 
     /// <summary>Grow/shrink the cell list, keeping every cell at its original (row, column).</summary>
-    public void Resize(int columns, int rows)
+    public int[] Resize(int columns, int rows)
     {
         columns = Math.Clamp(columns, 1, 12);
         rows = Math.Clamp(rows, 1, 12);
         var old = Cells;
         int oldCols = Math.Max(1, Columns), oldRows = Math.Max(1, Rows);
+        var map = new int[columns * rows];
         var next = new List<CellConfig>(columns * rows);
         for (int r = 0; r < rows; r++)
         {
@@ -383,6 +384,7 @@ public sealed class GridPreset
             {
                 int oldIndex = r * oldCols + c;
                 bool inOldGrid = r < oldRows && c < oldCols && oldIndex < old.Count;
+                map[r * columns + c] = inOldGrid ? oldIndex : -1;
                 next.Add(inOldGrid ? old[oldIndex] : new CellConfig());
             }
         }
@@ -393,6 +395,7 @@ public sealed class GridPreset
         Merges.RemoveAll(m => m.Bottom >= rows || m.Right >= columns);
         FitWeights(ColumnWeights, columns);
         FitWeights(RowWeights, rows);
+        return map;
     }
 
     /// <summary>Dragged sizes survive a resize: cut off with the columns, new ones as wide as the average.</summary>

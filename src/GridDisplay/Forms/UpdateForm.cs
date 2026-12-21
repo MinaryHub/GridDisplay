@@ -144,6 +144,7 @@ public sealed class UpdateForm : Form
         });
 
         _autoCheck.Location = new Point(S(112), S(78));
+        _autoCheck.CheckedChanged += (_, _) => _hours.Enabled = _autoCheck.Checked;
         feedBox.Controls.Add(_autoCheck);
         _hours.Bounds = new Rectangle(_autoCheck.Location.X + _autoCheck.PreferredSize.Width + S(12), S(76), S(58), S(23));
         feedBox.Controls.Add(_hours);
@@ -167,6 +168,7 @@ public sealed class UpdateForm : Form
         _feedUrl.Text = _state.UpdateFeedUrl;
         _autoCheck.Checked = _state.AutoCheckUpdates;
         _hours.Value = Math.Clamp(_state.UpdateCheckHours <= 0 ? 24 : _state.UpdateCheckHours, 1, 168);
+        _hours.Enabled = _autoCheck.Checked;
         _lastChecked.Text = _state.LastUpdateCheckUtc is { } utc
             ? L.T($"마지막 확인 {utc.ToLocalTime():yyyy-MM-dd HH:mm}", $"Last checked {utc.ToLocalTime():yyyy-MM-dd HH:mm}")
             : L.T("확인한 적 없음", "Never checked");
@@ -178,9 +180,14 @@ public sealed class UpdateForm : Form
         // Nothing to commit on a Store build — those controls were never shown, so writing them
         // back would only mark the state dirty and provoke a pointless save.
         if (_storeManaged) return;
-        _state.UpdateFeedUrl = _feedUrl.Text.Trim();
-        _state.AutoCheckUpdates = _autoCheck.Checked;
-        _state.UpdateCheckHours = (int)_hours.Value;
+        string url = _feedUrl.Text.Trim();
+        bool autoCheck = _autoCheck.Checked;
+        int hours = (int)_hours.Value;
+        if (url == _state.UpdateFeedUrl && autoCheck == _state.AutoCheckUpdates && hours == _state.UpdateCheckHours)
+            return;
+        _state.UpdateFeedUrl = url;
+        _state.AutoCheckUpdates = autoCheck;
+        _state.UpdateCheckHours = hours;
         SettingsChanged = true;
     }
 
@@ -324,6 +331,7 @@ public sealed class UpdateForm : Form
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
         if (_busy && e.CloseReason == CloseReason.UserClosing) e.Cancel = true;
+        if (!e.Cancel) CommitState();
         base.OnFormClosing(e);
     }
 
@@ -353,18 +361,18 @@ public sealed class UpdateForm : Form
         }
     }
 
-    private static Label Caption(string text, int x, int y) => new()
+    private Label Caption(string text, int x, int y) => new()
     {
         Text = text,
         AutoSize = true,
-        Location = new Point(x, y + 3),
+        Location = new Point(x, y + S(3)),
         ForeColor = Color.FromArgb(90, 90, 100),
     };
 
-    private static Label Value(string text, int x, int y, int width) => new()
+    private Label Value(string text, int x, int y, int width) => new()
     {
         Text = text,
-        Bounds = new Rectangle(x, y, width, 20),
+        Bounds = new Rectangle(x, y, width, S(20)),
         AutoEllipsis = true,
     };
 
