@@ -140,6 +140,7 @@ public sealed class CellHost : Panel
     private readonly System.Windows.Forms.Timer _recoverTimer = new();
     private int _recoverAttempts;
     private DateTime _lastRecoverUtc = DateTime.MinValue;
+    private bool _needsReload;
 
     public CellHost(int index, CellConfig config)
     {
@@ -149,6 +150,7 @@ public sealed class CellHost : Panel
         BackColor = Color.FromArgb(24, 24, 27);
         BorderStyle = BorderStyle.None;
         TabStop = false;
+        Cursor = Cursors.Default;
 
         _placeholder = new Label
         {
@@ -188,7 +190,20 @@ public sealed class CellHost : Panel
             try
             {
                 StatusText = string.Empty;
-                _web.CoreWebView2.Reload();
+                if (!Visible)
+                {
+                    _needsReload = true;
+                    return;
+                }
+                if (_stillWanted)
+                {
+                    _ = RefreshStillAsync(reload: true, settleMs: 4000);
+                }
+                else
+                {
+                    Wake();
+                    _web.CoreWebView2.Reload();
+                }
                 Services.HealthMonitor.Event($"Cell {Index + 1} reloaded (attempt {_recoverAttempts})");
             }
             catch
@@ -268,6 +283,7 @@ public sealed class CellHost : Panel
         _recoverTimer.Stop();
         _recoverAttempts = 0;
         _refreshTimer.Stop();
+        _needsReload = false;
 
         _cts = new CancellationTokenSource();
         var ct = _cts.Token;
@@ -293,6 +309,93 @@ public sealed class CellHost : Panel
             default:
                 StatusText = EmptyText;
                 break;
+        }
+    }
+
+    /// <summary>
+    /// Apply edited settings without tearing down a running browser or program when only
+    /// lightweight options changed (title, zoom, keep-alive, refresh interval, cookies, etc.).
+    /// Falls back to <see cref="ApplyAsync"/> whenever the host must be recreated.
+    /// </summary>
+    public async Task UpdateConfigAsync(CellConfig updated)
+    {
+        if (updated.Kind != Config.Kind || updated.Kind == CellKind.Empty)
+        {
+            await ApplyAsync(updated).ConfigureAwait(true);
+            return;
+        }
+
+        if (updated.Kind == CellKind.Browser)
+        {
+            if (_web is null || !_webReady || _web.IsDisposed ||
+                !string.Equals((Config.ProfileName ?? string.Empty).Trim(),
+                               (updated.ProfileName ?? string.Empty).Trim(),
+                               StringComparison.OrdinalIgnoreCase))
+            {
+                await ApplyAsync(updated).ConfigureAwait(true);
+                return;
+            }
+
+            string prevStart = Config.StartUrl;
+            bool zoomChanged = Config.FitToCell != updated.FitToCell
+                || Math.Abs(Config.ZoomFactor - updated.ZoomFactor) > 0.0005
+                || Math.Abs(Config.ZoomScale - updated.ZoomScale) > 0.0005;
+
+            Config = updated;
+            SyncKeepAlive();
+            SyncRefreshTimer();
+
+            if (Config.KeepSignedIn)
+            {
+                if (!_cookieTimer.Enabled) _cookieTimer.Start();
+                _ = PersistSessionCookiesAsync();
+            }
+            else
+            {
+                _cookieTimer.Stop();
+            }
+
+            if (!Config.ReturnAfterLogin) _returnTo = null;
+            if (zoomChanged)
+            {
+                _appliedZoom = 0;
+                ApplyZoom();
+            }
+
+            if (!SameAddress(prevStart, updated.StartUrl))
+            {
+                _goodUrl = NormalizeUrl(updated.StartUrl);
+                _returnTo = null;
+                if (_stillWanted)
+                {
+                    _firstLoadDone = false;
+                    Wake();
+                }
+                Navigate(updated.StartUrl);
+            }
+            else if (zoomChanged && _stillWanted && Visible && _frozen)
+            {
+                _ = RefreshStillAsync(reload: false, settleMs: 600);
+            }
+            return;
+        }
+
+        if (updated.Kind == CellKind.Program)
+        {
+            bool sameLaunch = _native is { IsAttached: true }
+                && string.Equals(Config.ExecutablePath, updated.ExecutablePath, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(Config.Arguments, updated.Arguments, StringComparison.Ordinal)
+                && string.Equals(Config.WorkingDirectory, updated.WorkingDirectory, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(Config.WindowTitleMatch, updated.WindowTitleMatch, StringComparison.Ordinal)
+                && Config.AttachToRunning == updated.AttachToRunning;
+
+            if (sameLaunch)
+            {
+                Config = updated;
+                return;
+            }
+
+            await ApplyAsync(updated).ConfigureAwait(true);
         }
     }
 
@@ -323,6 +426,7 @@ public sealed class CellHost : Panel
         _web = view;
         Controls.Add(view);
         view.BringToFront();
+        if (_placeholder.Visible) _placeholder.BringToFront();
 
         try
         {
@@ -433,6 +537,7 @@ public sealed class CellHost : Panel
         _native = host;
         Controls.Add(host);
         host.BringToFront();
+        if (_placeholder.Visible) _placeholder.BringToFront();
         host.ChildLost += _ =>
         {
             StatusText = L.T("프로그램 창이 종료되었습니다.\n우클릭 → 다시 시작", "The program window has closed.\nRight-click → Restart cell");
@@ -552,6 +657,8 @@ public sealed class CellHost : Panel
         Config.ZoomScale = 1.0;
         _appliedZoom = 0;
         ApplyZoom();
+        if (_stillWanted && _webReady && Visible && _frozen)
+            _ = RefreshStillAsync(reload: false, settleMs: 600);
         StateChanged?.Invoke(this);
     }
 
@@ -739,7 +846,8 @@ public sealed class CellHost : Panel
         {
             var manager = _web.CoreWebView2.CookieManager;
             var cookies = await manager.GetCookiesAsync(null).ConfigureAwait(true);
-            var until = DateTime.Now + SignedInLifetime;
+            if (_web is null || !_webReady) return;
+            var until = DateTime.UtcNow.AddDays(399);
             foreach (var cookie in cookies)
             {
                 if (!cookie.IsSession) continue;
@@ -798,11 +906,25 @@ public sealed class CellHost : Panel
         if (Config.Kind != CellKind.Browser) return;
         if (live)
         {
-            if (!_stillWanted && !_frozen) return;
+            if (!_stillWanted && !_frozen && !_needsReload) return;
             _stillWanted = false;
             _stillGen++;
             _stillTimer.Stop();
             Thaw();
+            if (_needsReload && _web is not null && _webReady)
+            {
+                _needsReload = false;
+                try { _web.CoreWebView2.Reload(); } catch { }
+            }
+            return;
+        }
+
+        if (_needsReload)
+        {
+            _needsReload = false;
+            _stillWanted = true;
+            StartStillTimer();
+            _ = RefreshStillAsync(reload: true, settleMs: 4000);
             return;
         }
 
@@ -875,7 +997,13 @@ public sealed class CellHost : Panel
             if (reload)
             {
                 _loadWaiter = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                try { web.CoreWebView2.Reload(); } catch { return; }
+                try { web.CoreWebView2.Reload(); }
+                catch
+                {
+                    _loadWaiter = null;
+                    FinishFailedStillCapture(gen, web);
+                    return;
+                }
                 await Task.WhenAny(_loadWaiter.Task, Task.Delay(30000)).ConfigureAwait(true);
             }
             await Task.Delay(settleMs).ConfigureAwait(true);
@@ -903,8 +1031,17 @@ public sealed class CellHost : Panel
         }
         catch
         {
-            // Left running: see the summary.
+            FinishFailedStillCapture(gen, web);
         }
+    }
+
+    private void FinishFailedStillCapture(int gen, WebView2 web)
+    {
+        if (gen != _stillGen || web != _web) return;
+        // Keep the last valid snapshot and put the page back to sleep instead of running invisibly
+        // behind _still; if there is no snapshot yet, leave the live page visible rather than blank.
+        if (_still.Image is not null && _stillWanted) Freeze();
+        else Thaw();
     }
 
     private void Freeze()
@@ -1022,6 +1159,7 @@ public sealed class CellHost : Panel
         _cookieTimer.Stop();
         _frames.Clear();
         _returnTo = null;
+        _needsReload = false;
         _stillTimer.Stop();
         _stillGen++;
         // _stillWanted is the wall's wish, not the content's state, so it outlives a restart of

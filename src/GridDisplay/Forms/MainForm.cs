@@ -39,16 +39,24 @@ public sealed class MainForm : Form
     private readonly ContextMenuStrip _menu = new();
 
     /// <summary>
-    /// Kept as a field because its caption and enabled state depend on the cell the menu was
-    /// opened over, which is only known when it opens.
+    /// Kept as fields because their caption, check state or visibility depend on the cell or
+    /// grid state when the menu opens.
     /// </summary>
+    private ToolStripMenuItem _settingsItem = null!;
+    private ToolStripMenuItem _reloadItem = null!;
     private ToolStripMenuItem _adoptUrlItem = null!;
     /// <summary>Shown only on a cell the user has zoomed with Ctrl+wheel.</summary>
     private ToolStripMenuItem _resetZoomItem = null!;
-    /// <summary>Always shown, enabled with a range selected — its caption says how to make one.</summary>
+    private ToolStripMenuItem _restartItem = null!;
+    /// <summary>Promoted to the top level when a range is selected.</summary>
     private ToolStripMenuItem _mergeItem = null!;
+    /// <summary>Always inside "Edit grid", enabled with a range selected — its caption explains how.</summary>
+    private ToolStripMenuItem _mergeSubItem = null!;
     /// <summary>Shown only on a merged cell.</summary>
     private ToolStripMenuItem _unmergeItem = null!;
+    private ToolStripMenuItem _resetWeightsItem = null!;
+    private ToolStripMenuItem _fullScreenItem = null!;
+    private ToolStripMenuItem _clearItem = null!;
 
     private GridPreset _preset = null!;
     private CancellationTokenSource? _applyCts;
@@ -68,6 +76,8 @@ public sealed class MainForm : Form
     private volatile int _dragOver = -1;
     private volatile bool _interactive;
     private volatile bool _closing;
+    /// <summary>Bumped when the grid or mode changes, so the hook thread drops stale press/drag state.</summary>
+    private volatile int _pointerEpoch;
 
     /// <summary>
     /// The window handle, cached for the hook thread. <c>Control.Handle</c> is a Control member
@@ -82,7 +92,9 @@ public sealed class MainForm : Form
     private volatile bool _menuOpen;
 
     // Touched only by the hook thread, in press -> move -> release order.
+    private int _hookPointerEpoch;
     private bool _swallowRelease;
+    private MouseButtons _swallowButton;
     private int _pressedCell = -1;
     private Point _pressPoint;
     private MouseButtons _pressButton;
@@ -211,6 +223,7 @@ public sealed class MainForm : Form
         if (_interactive) SetInteractive(false);
         _zoomed = -1;
         _hover = -1;
+        _pointerEpoch++;
 
         SuspendLayout();
         foreach (var cell in _cells) DisposeHost(cell);
@@ -520,17 +533,67 @@ public sealed class MainForm : Form
         if (g is null || !CanResizeGrid || !g.Area.Contains(p)) return (false, 0);
         // A little slack either side, so a narrow gap is still easy to catch.
         int slack = Scaled(3);
-        for (int k = 1; k < _preset.Columns; k++)
+        if (p.Y >= g.Area.Top + g.Gap && p.Y < g.Area.Bottom - g.Gap)
         {
-            var (from, to) = g.ColumnGap(k);
-            if (p.X >= from - slack && p.X < to + slack) return (true, k);
+            for (int k = 1; k < _preset.Columns; k++)
+            {
+                if (IsColumnGapCovered(k)) continue;
+                var (from, to) = g.ColumnGap(k);
+                if (p.X >= from - slack && p.X < to + slack) return (true, k);
+            }
         }
-        for (int k = 1; k < _preset.Rows; k++)
+        if (p.X >= g.Area.Left + g.Gap && p.X < g.Area.Right - g.Gap)
         {
-            var (from, to) = g.RowGap(k);
-            if (p.Y >= from - slack && p.Y < to + slack) return (false, k);
+            for (int k = 1; k < _preset.Rows; k++)
+            {
+                if (IsRowGapCovered(k)) continue;
+                var (from, to) = g.RowGap(k);
+                if (p.Y >= from - slack && p.Y < to + slack) return (false, k);
+            }
         }
         return (false, 0);
+    }
+
+    private bool IsColumnGapCovered(int k)
+    {
+        for (int r = 0; r < _preset.Rows; r++)
+        {
+            bool covered = false;
+            foreach (var m in _preset.Merges)
+            {
+                if (m.Row <= r && m.Bottom >= r && m.Column < k && m.Right >= k)
+                {
+                    covered = true;
+                    break;
+                }
+            }
+            if (!covered) return false;
+        }
+        return true;
+    }
+
+    private bool IsRowGapCovered(int k)
+    {
+        for (int c = 0; c < _preset.Columns; c++)
+        {
+            bool covered = false;
+            foreach (var m in _preset.Merges)
+            {
+                if (m.Column <= c && m.Right >= c && m.Row < k && m.Bottom >= k)
+                {
+                    covered = true;
+                    break;
+                }
+            }
+            if (!covered) return false;
+        }
+        return true;
+    }
+
+    protected override void OnMouseLeave(EventArgs e)
+    {
+        base.OnMouseLeave(e);
+        if (!_sizing && Cursor != Cursors.Default) Cursor = Cursors.Default;
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
@@ -681,30 +744,31 @@ public sealed class MainForm : Form
         PublishHitTestMap();
     }
 
+    private static readonly Pen IdlePen = new(Color.FromArgb(42, 42, 48), 1);
+    private static readonly Pen SelectedPen = new(Color.FromArgb(120, 120, 135), 2);
+    private static readonly Pen HoverPen = new(AccentColor, 3);
+    // Drag feedback lives in the frames because the form cannot paint over child windows —
+    // the gap between cells is the only canvas it owns.
+    private static readonly Pen DropTargetPen = new(Color.FromArgb(110, 210, 140), 3);
+    private static readonly Pen DragSourcePen = new(Color.FromArgb(110, 210, 140), 2)
+    {
+        DashStyle = System.Drawing.Drawing2D.DashStyle.Dash,
+    };
+    private static readonly Pen RangePen = new(Color.FromArgb(150, 200, 255), 2);
+
     protected override void OnPaint(PaintEventArgs e)
     {
         base.OnPaint(e);
 
         if (_interactive || _zoomed >= 0 || _cells.Count == 0) return;
 
-        using var idle = new Pen(Color.FromArgb(42, 42, 48), 1);
-        using var selected = new Pen(Color.FromArgb(120, 120, 135), 2);
-        using var hovered = new Pen(AccentColor, 3);
-        // Drag feedback lives in the frames because the form cannot paint over child windows —
-        // the gap between cells is the only canvas it owns.
-        using var dropTarget = new Pen(Color.FromArgb(110, 210, 140), 3);
-        using var dragSource = new Pen(Color.FromArgb(110, 210, 140), 2)
-        {
-            DashStyle = System.Drawing.Drawing2D.DashStyle.Dash,
-        };
-
         for (int i = 0; i < _cells.Count; i++)
         {
             if (!_cells[i].Visible) continue;
             if (LabelStripHeight > 0) DrawCellLabel(e.Graphics, e.ClipRectangle, i);
             var pen = _dragFrom >= 0
-                ? i == _dragOver && i != _dragFrom ? dropTarget : i == _dragFrom ? dragSource : idle
-                : i == _hover ? hovered : i == _selected ? selected : idle;
+                ? i == _dragOver && i != _dragFrom ? DropTargetPen : i == _dragFrom ? DragSourcePen : IdlePen
+                : i == _hover ? HoverPen : i == _selected ? SelectedPen : IdlePen;
             int inflate = (int)Math.Ceiling(pen.Width / 2f);
             var r = Rectangle.Inflate(CellSlot(i), inflate, inflate);
             e.Graphics.DrawRectangle(pen, r.Left, r.Top, r.Width - 1, r.Height - 1);
@@ -722,10 +786,9 @@ public sealed class MainForm : Form
             }
             if (!block.IsEmpty)
             {
-                using var rangePen = new Pen(Color.FromArgb(150, 200, 255), 2);
                 int pad = Math.Max(3, S.CellGap / 2 + 1);
                 var r = Rectangle.Inflate(block, pad, pad);
-                e.Graphics.DrawRectangle(rangePen, r.Left, r.Top, r.Width - 1, r.Height - 1);
+                e.Graphics.DrawRectangle(RangePen, r.Left, r.Top, r.Width - 1, r.Height - 1);
             }
         }
     }
@@ -734,6 +797,11 @@ public sealed class MainForm : Form
     private static readonly Color LabelTextColor = Color.FromArgb(230, 230, 235);
     private static readonly Color LabelDimColor = Color.FromArgb(154, 154, 166);
     private static readonly Color LabelOnColor = Color.FromArgb(63, 182, 139);
+    private static readonly SolidBrush LabelStripBrush = new(LabelStripColor);
+    private static readonly SolidBrush BadgeLiveBrush = new(Color.FromArgb(240, 120, 110));
+    private static readonly SolidBrush BadgeZoomBrush = new(AccentColor);
+    private static readonly SolidBrush BadgeDimBrush = new(LabelDimColor);
+    private static readonly SolidBrush BadgeOnBrush = new(LabelOnColor);
 
     /// <summary>
     /// Number, name and the settings worth seeing from across the room, painted into the strip
@@ -747,15 +815,14 @@ public sealed class MainForm : Form
         var strip = new Rectangle(b.Left, b.Bottom, b.Width, LabelStripHeight);
         if (strip.Height <= 0 || !strip.IntersectsWith(clip)) return;
 
-        using var fill = new SolidBrush(LabelStripColor);
-        g.FillRectangle(fill, strip);
+        g.FillRectangle(LabelStripBrush, strip);
 
         const TextFormatFlags flags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
                                       TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis;
         int pad = Scaled(8), x = strip.Left + pad, right = strip.Right - pad;
 
         // Badges from the right, so the name gets whatever room is left over.
-        foreach (var (text, color) in CellBadges(cell))
+        foreach (var (text, dotBrush) in CellBadges(cell))
         {
             // Measured and drawn without ellipsis, plus slack: measuring and drawing round
             // differently, and with EndEllipsis a badge came out as "로…".
@@ -767,7 +834,6 @@ public sealed class MainForm : Form
             right -= w;
             TextRenderer.DrawText(g, text, Font, new Rectangle(right, strip.Top, w, strip.Height), LabelDimColor, badgeFlags);
             right -= dot + Scaled(5);
-            using var dotBrush = new SolidBrush(color);
             var smooth = g.SmoothingMode;
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
             g.FillEllipse(dotBrush, right, strip.Top + (strip.Height - dot) / 2, dot, dot);
@@ -786,15 +852,15 @@ public sealed class MainForm : Form
                 cell.Config.IsConfigured ? LabelTextColor : LabelDimColor, flags);
     }
 
-    private static IEnumerable<(string Text, Color Color)> CellBadges(CellHost cell)
+    private static IEnumerable<(string Text, Brush Brush)> CellBadges(CellHost cell)
     {
         var c = cell.Config;
         if (c.Kind != CellKind.Browser) yield break;
-        if (c.LiveInGrid) yield return (L.T("실시간", "Live"), Color.FromArgb(240, 120, 110));
-        if (cell.HasUserZoom) yield return (L.T($"배율 {c.ZoomScale * 100:0}%", $"Zoom {c.ZoomScale * 100:0}%"), AccentColor);
-        if (c.RefreshMinutes > 0) yield return (L.T($"{c.RefreshMinutes}분", $"{c.RefreshMinutes} min"), LabelDimColor);
-        if (c.PreventLogout) yield return (L.T("로그아웃 방지", "Prevent sign-out"), LabelOnColor);
-        if (c.KeepSignedIn) yield return (L.T("로그인 유지", "Stay signed in"), LabelOnColor);
+        if (c.LiveInGrid) yield return (L.T("실시간", "Live"), BadgeLiveBrush);
+        if (cell.HasUserZoom) yield return (L.T($"배율 {c.ZoomScale * 100:0}%", $"Zoom {c.ZoomScale * 100:0}%"), BadgeZoomBrush);
+        if (c.RefreshMinutes > 0) yield return (L.T($"{c.RefreshMinutes}분", $"{c.RefreshMinutes} min"), BadgeDimBrush);
+        if (c.PreventLogout) yield return (L.T("로그아웃 방지", "Prevent sign-out"), BadgeOnBrush);
+        if (c.KeepSignedIn) yield return (L.T("로그인 유지", "Stay signed in"), BadgeOnBrush);
     }
 
     private void InvalidateCellFrame(int index)
@@ -867,10 +933,25 @@ public sealed class MainForm : Form
     private DialogResult ShowMessage(string text, string caption, MessageBoxButtons buttons, MessageBoxIcon icon) =>
         RunModal(() => MessageBox.Show(this, text, caption, buttons, icon));
 
+    private void SyncHookPointerEpoch()
+    {
+        int epoch = _pointerEpoch;
+        if (_hookPointerEpoch == epoch) return;
+        _hookPointerEpoch = epoch;
+        _pressedCell = -1;
+        _swallowRelease = false;
+        _dragFrom = -1;
+        _dragOver = -1;
+    }
+
     private bool OnGlobalMouseDown(MouseButtons button, Point screen, int index)
     {
+        SyncHookPointerEpoch();
         if (_interactive || _closing) return false;
         if (index < 0) return false;
+
+        // Do not let another button press clobber an active drag gesture.
+        if (_dragFrom >= 0) return true;
 
         // One of our modal dialogs (cell settings, set manager, a message box) is open. Acting on
         // a press now would run a zoom, swap or set switch inside the dialog's modal loop and
@@ -882,6 +963,7 @@ public sealed class MainForm : Form
         {
             _pressedCell = -1;
             _swallowRelease = true;
+            _swallowButton = button;
             return true;
         }
 
@@ -890,6 +972,7 @@ public sealed class MainForm : Form
         if (_menuOpen)
         {
             _swallowRelease = true;
+            _swallowButton = button;
             _pressedCell = -1;
             Post(() => _menu.Close(ToolStripDropDownCloseReason.AppClicked));
             return true;
@@ -907,13 +990,18 @@ public sealed class MainForm : Form
 
     private bool OnGlobalMouseUp(MouseButtons button, Point screen, int index)
     {
+        SyncHookPointerEpoch();
         if (_interactive || _closing) return false;
-        if (_swallowRelease)
+        if (_swallowRelease && button == _swallowButton)
         {
-            // The release of the click that closed the menu.
+            // The release of the click that closed the menu or landed on a modal dialog.
             _swallowRelease = false;
             return true;
         }
+
+        // Ignore releases from other buttons while a left-button drag is in progress.
+        if (_dragFrom >= 0 && button != MouseButtons.Left) return true;
+
         int pressed = _pressedCell;
         _pressedCell = -1;
 
@@ -931,6 +1019,8 @@ public sealed class MainForm : Form
             });
             return true;
         }
+
+        if (pressed >= 0 && button != _pressButton) return false;
 
         if (index < 0) return false;
 
@@ -962,6 +1052,7 @@ public sealed class MainForm : Form
 
     private void OnGlobalMouseMove(Point screen, int index)
     {
+        SyncHookPointerEpoch();
         // Throttling and the hit test both happen in the hook now; this only reacts.
         if (_interactive || _closing || _zoomed >= 0 || _sizing) return;
 
@@ -1059,8 +1150,7 @@ public sealed class MainForm : Form
                 }
                 if (_zoomed >= 0)
                 {
-                    int z = _zoomed;
-                    Post(() => ToggleZoom(z));
+                    Post(LeaveZoom);
                     return true;
                 }
                 return false;
@@ -1093,7 +1183,7 @@ public sealed class MainForm : Form
             return true;
         }
 
-        if ((key & Keys.Control) == Keys.Control)
+        if ((key & Keys.Modifiers) == Keys.Control)
         {
             var code = key & Keys.KeyCode;
             if (code >= Keys.D1 && code <= Keys.D9)
@@ -1393,7 +1483,8 @@ public sealed class MainForm : Form
     private void ToggleZoom(int index)
     {
         if (index < 0 || index >= _cells.Count) return;
-        if (_interactive) SetInteractive(false);
+        bool wasInteractive = _interactive;
+        if (wasInteractive) SetInteractive(false, publish: false);
 
         if (_zoomed == index)
         {
@@ -1412,11 +1503,18 @@ public sealed class MainForm : Form
         Invalidate();
         UpdateTitle();
 
+        // Focus must be restored after SetFullScreen / Relayout so it targets the recreated handle.
+        if (wasInteractive && _zoomed < 0)
+        {
+            Activate();
+            NativeMethods.ForceFocus(Handle);
+        }
+
         if (_zoomed >= 0) _closeZoomTimer.Start();
         else UpdateCloseZoom();
     }
 
-    private void SetInteractive(bool on)
+    private void SetInteractive(bool on, bool publish = true)
     {
         if (on)
         {
@@ -1427,14 +1525,17 @@ public sealed class MainForm : Form
                 ToggleZoom(_selected);
             }
             if (_zoomed < 0) return;
+            _pointerEpoch++;
         }
 
         _interactive = on;
         _hook.MouseCaptureEnabled = !on;
 
-        Relayout();
-        Invalidate();
-        PublishHitTestMap();
+        if (publish)
+        {
+            Invalidate();
+            PublishHitTestMap();
+        }
 
         // Keep-alive goes on in input mode — a zoomed cell is often just left on screen. Only the
         // cell being worked in is told, so it can keep its synthetic keys out of the user's typing.
@@ -1448,13 +1549,13 @@ public sealed class MainForm : Form
             _bannerTimer.Stop();
             _banner.Visible = false;
         }
-        else
+        else if (publish)
         {
             // Focus currently sits in another process's window; a plain Focus() will not move it.
             Activate();
             NativeMethods.ForceFocus(Handle);
         }
-        UpdateTitle();
+        if (publish) UpdateTitle();
     }
 
     /// <summary>
@@ -1497,8 +1598,8 @@ public sealed class MainForm : Form
     {
         if (on)
         {
-            _restoreBounds = Bounds;
             _restoreState = WindowState;
+            _restoreBounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
             _restoreBorder = FormBorderStyle;
 
             var screen = Screen.FromControl(this);
@@ -1511,8 +1612,8 @@ public sealed class MainForm : Form
         {
             TopMost = false;
             FormBorderStyle = _restoreBorder;
+            Bounds = _restoreBounds;
             WindowState = _restoreState;
-            if (_restoreState == FormWindowState.Normal) Bounds = _restoreBounds;
         }
     }
 
@@ -1582,7 +1683,6 @@ public sealed class MainForm : Form
 
     private void BuildCloseZoom()
     {
-        int size = Scaled(48);
         _closeZoom.Text = "✕";
         _closeZoom.Font = new Font("Segoe UI", 14f, FontStyle.Bold);
         _closeZoom.FlatStyle = FlatStyle.Flat;
@@ -1592,17 +1692,30 @@ public sealed class MainForm : Form
         _closeZoom.ForeColor = Color.White;
         _closeZoom.TabStop = false;
         _closeZoom.Visible = false;
-        _closeZoom.Size = new Size(size, size);
-        using (var round = new System.Drawing.Drawing2D.GraphicsPath())
-        {
-            round.AddEllipse(0, 0, size, size);
-            _closeZoom.Region = new Region(round);
-        }
+        UpdateCloseZoomSize();
         _closeZoom.Click += (_, _) => LeaveZoom();
         _closeZoomTip.SetToolTip(_closeZoom, L.T("격자로 돌아가기 (Esc)", "Back to grid (Esc)"));
         Controls.Add(_closeZoom);
 
         _closeZoomTimer.Tick += (_, _) => UpdateCloseZoom();
+    }
+
+    private void UpdateCloseZoomSize()
+    {
+        int size = Scaled(48);
+        _closeZoom.Size = new Size(size, size);
+        var old = _closeZoom.Region;
+        using var round = new System.Drawing.Drawing2D.GraphicsPath();
+        round.AddEllipse(0, 0, size, size);
+        _closeZoom.Region = new Region(round);
+        old?.Dispose();
+    }
+
+    protected override void OnDpiChanged(DpiChangedEventArgs e)
+    {
+        base.OnDpiChanged(e);
+        UpdateCloseZoomSize();
+        Relayout();
     }
 
     private void UpdateCloseZoom()
@@ -1643,7 +1756,7 @@ public sealed class MainForm : Form
         _menu.BackColor = DarkMenuColors.Background;
         _menu.ForeColor = LabelTextColor;
         _menu.ShowImageMargin = false;
-        // Room for the tick on "셀 이름표 표시".
+        // Room for the tick on "셀 이름표 표시" and "전체 화면".
         _menu.ShowCheckMargin = true;
         _menu.Opened += (_, _) =>
         {
@@ -1662,36 +1775,41 @@ public sealed class MainForm : Form
 
         _menuHeader = new ToolStripLabel { ForeColor = LabelDimColor, Margin = new Padding(4, 4, 4, 2) };
         _menu.Items.Add(_menuHeader);
-        _menu.Items.Add(L.T("셀 설정…", "Cell settings…"), null, (_, _) => EditCell(_menuCell));
-        _menu.Items.Add(L.T("새로 고침", "Reload"), null, (_, _) => CellAt(_menuCell)?.Reload());
+        _settingsItem = new ToolStripMenuItem(L.T("셀 설정…", "Cell settings…"), null, (_, _) => EditCell(_menuCell));
+        _menu.Items.Add(_settingsItem);
+        _reloadItem = new ToolStripMenuItem(L.T("새로 고침", "Reload"), null, (_, _) => CellAt(_menuCell)?.Reload())
+        {
+            ShortcutKeyDisplayString = "Ctrl+R",
+        };
+        _menu.Items.Add(_reloadItem);
         _resetZoomItem = new ToolStripMenuItem(L.T("배율 원래대로", "Reset zoom"), null, (_, _) => CellAt(_menuCell)?.ResetZoom());
         _menu.Items.Add(_resetZoomItem);
         _liveItem = new ToolStripMenuItem(L.T("격자에서도 실시간 표시", "Live in grid"), null, (_, _) => ToggleLiveInGrid(_menuCell));
         _menu.Items.Add(_liveItem);
         _adoptUrlItem = new ToolStripMenuItem(L.T("현재 주소를 이 칸의 주소로", "Use current page as this cell's address"), null, (_, _) => AdoptCurrentUrl(_menuCell));
         _menu.Items.Add(_adoptUrlItem);
-        _menu.Items.Add(L.T("셀 다시 시작", "Restart cell"), null, (_, _) => RestartCell(_menuCell));
+        _restartItem = new ToolStripMenuItem(L.T("셀 다시 시작", "Restart cell"), null, (_, _) => RestartCell(_menuCell));
+        _menu.Items.Add(_restartItem);
         _menu.Items.Add(new ToolStripSeparator());
         _mergeItem = new ToolStripMenuItem(L.T("셀 합치기", "Merge cells"), null, (_, _) => MergeRange());
         _menu.Items.Add(_mergeItem);
         _unmergeItem = new ToolStripMenuItem(L.T("셀 나누기", "Split cell"), null, (_, _) => UnmergeCell(_menuCell));
         _menu.Items.Add(_unmergeItem);
-        _menu.Items.Add(BuildInsertMenu());
-        _menu.Items.Add(BuildDeleteMenu());
-        _menu.Items.Add(new ToolStripSeparator());
+        _menu.Items.Add(BuildEditGridMenu());
         _menu.Items.Add(BuildSetMenu());
-        _menu.Items.Add(BuildGridSizeMenu());
-        _menu.Items.Add(L.T("세트 관리…", "Manage sets…"), null, (_, _) => ManagePresets());
-        _menu.Items.Add(L.T("현재 배치를 새 세트로 저장…", "Save layout as new set…"), null, (_, _) => SaveAsNewPreset());
-        _labelsItem = new ToolStripMenuItem(L.T("셀 이름표 표시", "Show cell labels"), null, (_, _) => ToggleCellLabels());
-        _menu.Items.Add(_labelsItem);
-        _menu.Items.Add(BuildLanguageMenu());
         _menu.Items.Add(new ToolStripSeparator());
-        _menu.Items.Add(new ToolStripMenuItem(L.T("전체 화면", "Full screen"), null, (_, _) => ToggleFullScreenByUser()) { ShortcutKeyDisplayString = "F11" });
-        _menu.Items.Add(BuildShortcutMenu());
-        _menu.Items.Add(L.T($"버전 및 업데이트…  (v{AppVersion.Display})", $"Version and updates…  (v{AppVersion.Display})"), null, (_, _) => ShowUpdateDialog());
+        _fullScreenItem = new ToolStripMenuItem(L.T("전체 화면", "Full screen"), null, (_, _) => ToggleFullScreenByUser())
+        {
+            ShortcutKeyDisplayString = "F11",
+        };
+        _menu.Items.Add(_fullScreenItem);
+        _menu.Items.Add(BuildSettingsMenu());
         _menu.Items.Add(new ToolStripSeparator());
-        _menu.Items.Add(new ToolStripMenuItem(L.T("셀 비우기", "Clear cell"), null, (_, _) => ClearCell(_menuCell)) { ForeColor = Color.FromArgb(240, 154, 154) });
+        _clearItem = new ToolStripMenuItem(L.T("셀 비우기", "Clear cell"), null, (_, _) => ClearCell(_menuCell))
+        {
+            ForeColor = Color.FromArgb(240, 154, 154),
+        };
+        _menu.Items.Add(_clearItem);
         _menu.Items.Add(L.T("종료", "Exit"), null, (_, _) => Close());
 
         foreach (ToolStripItem item in _menu.Items)
@@ -1699,8 +1817,8 @@ public sealed class MainForm : Form
     }
 
     /// <summary>
-    /// Every set, the open one ticked, each with its Ctrl+N. Rebuilt on open — sets are added,
-    /// renamed and reordered underneath this menu.
+    /// Every set, the open one ticked, each with its Ctrl+N, plus set management and save-as.
+    /// Rebuilt on open — sets are added, renamed and reordered underneath this menu.
     /// </summary>
     private ToolStripMenuItem BuildSetMenu()
     {
@@ -1724,54 +1842,83 @@ public sealed class MainForm : Form
                 };
                 item.DropDownItems.Add(entry);
             }
+            item.DropDownItems.Add(new ToolStripSeparator());
+            item.DropDownItems.Add(new ToolStripMenuItem(L.T("세트 관리…", "Manage sets…"), null, (_, _) => ManagePresets()) { ForeColor = LabelTextColor });
+            item.DropDownItems.Add(new ToolStripMenuItem(L.T("현재 배치를 새 세트로 저장…", "Save layout as new set…"), null, (_, _) => SaveAsNewPreset()) { ForeColor = LabelTextColor });
         };
         return item;
     }
 
     /// <summary>
-    /// Insert a column or row next to the cell the menu was opened over, as a spreadsheet's
-    /// Insert does. A merged cell counts from its outer edge, so "to the right" lands after all
-    /// of it. Enabling is refreshed on open — the grid may already be at its 12 limit.
+    /// Structural grid operations gathered in one submenu: merge, insert/delete row/column,
+    /// grid size presets, and reset dragged column/row sizes.
     /// </summary>
-    private ToolStripMenuItem BuildInsertMenu()
+    private ToolStripMenuItem BuildEditGridMenu()
     {
-        var item = new ToolStripMenuItem(L.T("삽입", "Insert")) { ForeColor = LabelTextColor };
+        var item = new ToolStripMenuItem(L.T("격자 편집", "Edit grid")) { ForeColor = LabelTextColor };
         StyleDropDown(item);
-        var left = new ToolStripMenuItem(L.T("왼쪽에 열 삽입", "Column to the left"), null, (_, _) => InsertColumn(_menuCell, after: false));
-        var right = new ToolStripMenuItem(L.T("오른쪽에 열 삽입", "Column to the right"), null, (_, _) => InsertColumn(_menuCell, after: true));
-        var above = new ToolStripMenuItem(L.T("위에 행 삽입", "Row above"), null, (_, _) => InsertRow(_menuCell, after: false));
-        var below = new ToolStripMenuItem(L.T("아래에 행 삽입", "Row below"), null, (_, _) => InsertRow(_menuCell, after: true));
-        foreach (var entry in new[] { left, right, above, below })
-        {
-            entry.ForeColor = LabelTextColor;
-            item.DropDownItems.Add(entry);
-        }
+
+        _mergeSubItem = new ToolStripMenuItem(L.T("셀 합치기", "Merge cells"), null, (_, _) => MergeRange()) { ForeColor = LabelTextColor };
+        var left = new ToolStripMenuItem(L.T("왼쪽에 열 삽입", "Column to the left"), null, (_, _) => InsertColumn(_menuCell, after: false)) { ForeColor = LabelTextColor };
+        var right = new ToolStripMenuItem(L.T("오른쪽에 열 삽입", "Column to the right"), null, (_, _) => InsertColumn(_menuCell, after: true)) { ForeColor = LabelTextColor };
+        var above = new ToolStripMenuItem(L.T("위에 행 삽입", "Row above"), null, (_, _) => InsertRow(_menuCell, after: false)) { ForeColor = LabelTextColor };
+        var below = new ToolStripMenuItem(L.T("아래에 행 삽입", "Row below"), null, (_, _) => InsertRow(_menuCell, after: true)) { ForeColor = LabelTextColor };
+        var deleteCol = new ToolStripMenuItem(L.T("이 열 삭제", "This column"), null, (_, _) => DeleteColumn(_menuCell)) { ForeColor = LabelTextColor };
+        var deleteRow = new ToolStripMenuItem(L.T("이 행 삭제", "This row"), null, (_, _) => DeleteRow(_menuCell)) { ForeColor = LabelTextColor };
+        _resetWeightsItem = new ToolStripMenuItem(L.T("열·행 크기 같게", "Reset column & row sizes"), null, (_, _) => ResetGridWeights()) { ForeColor = LabelTextColor };
+
+        item.DropDownItems.Add(_mergeSubItem);
+        item.DropDownItems.Add(new ToolStripSeparator());
+        item.DropDownItems.Add(left);
+        item.DropDownItems.Add(right);
+        item.DropDownItems.Add(above);
+        item.DropDownItems.Add(below);
+        item.DropDownItems.Add(new ToolStripSeparator());
+        item.DropDownItems.Add(deleteCol);
+        item.DropDownItems.Add(deleteRow);
+        item.DropDownItems.Add(new ToolStripSeparator());
+        item.DropDownItems.Add(BuildGridSizeMenu());
+        item.DropDownItems.Add(_resetWeightsItem);
+
         item.DropDownOpening += (_, _) =>
         {
+            _mergeSubItem.Enabled = _range is not null;
+            _mergeSubItem.Text = _range is not null
+                ? L.T("셀 합치기", "Merge cells")
+                : L.T("셀 합치기  (Shift+클릭으로 여러 칸 선택)", "Merge cells  (Shift+click to select several)");
             left.Enabled = right.Enabled = _preset.Columns < 12;
             above.Enabled = below.Enabled = _preset.Rows < 12;
+            deleteCol.Enabled = _preset.Columns > 1;
+            deleteRow.Enabled = _preset.Rows > 1;
+            _resetWeightsItem.Enabled = _preset.ColumnWeights.Count > 0 || _preset.RowWeights.Count > 0;
         };
         return item;
     }
 
-    /// <summary>Delete the column or row the menu was opened over. Never the last one.</summary>
-    private ToolStripMenuItem BuildDeleteMenu()
+    private ToolStripMenuItem BuildSettingsMenu()
     {
-        var item = new ToolStripMenuItem(L.T("삭제", "Delete")) { ForeColor = LabelTextColor };
+        var item = new ToolStripMenuItem(L.T("설정 및 정보", "Settings & info")) { ForeColor = LabelTextColor };
         StyleDropDown(item);
-        var column = new ToolStripMenuItem(L.T("이 열 삭제", "This column"), null, (_, _) => DeleteColumn(_menuCell));
-        var row = new ToolStripMenuItem(L.T("이 행 삭제", "This row"), null, (_, _) => DeleteRow(_menuCell));
-        foreach (var entry in new[] { column, row })
-        {
-            entry.ForeColor = LabelTextColor;
-            item.DropDownItems.Add(entry);
-        }
-        item.DropDownOpening += (_, _) =>
-        {
-            column.Enabled = _preset.Columns > 1;
-            row.Enabled = _preset.Rows > 1;
-        };
+        _labelsItem = new ToolStripMenuItem(L.T("셀 이름표 표시", "Show cell labels"), null, (_, _) => ToggleCellLabels()) { ForeColor = LabelTextColor };
+        item.DropDownItems.Add(_labelsItem);
+        item.DropDownItems.Add(BuildLanguageMenu());
+        item.DropDownItems.Add(BuildShortcutMenu());
+        item.DropDownItems.Add(new ToolStripMenuItem(
+            L.T($"버전 및 업데이트…  (v{AppVersion.Display})", $"Version and updates…  (v{AppVersion.Display})"),
+            null,
+            (_, _) => ShowUpdateDialog()) { ForeColor = LabelTextColor });
         return item;
+    }
+
+    private void ResetGridWeights()
+    {
+        if (_preset is null) return;
+        _preset.ColumnWeights.Clear();
+        _preset.RowWeights.Clear();
+        _store.SaveSet(_preset);
+        Relayout();
+        Invalidate();
+        ShowBanner(L.T("열·행 크기를 모두 같게 했습니다", "Columns and rows set to equal sizes"));
     }
 
     /// <summary>The keys there are, for whoever has not learned them yet.</summary>
@@ -1914,18 +2061,36 @@ public sealed class MainForm : Form
             InvalidateCellFrame(index);
         }
 
-        _mergeItem.Enabled = _range is not null;
-        _mergeItem.Text = _range is not null
-            ? L.T("셀 합치기", "Merge cells")
-            : L.T("셀 합치기  (Shift+클릭으로 여러 칸 선택)", "Merge cells  (Shift+click to select several)");
+        var host = CellAt(index);
+        bool isConfigured = host?.Config.IsConfigured == true;
+        bool isBrowser = host?.Config.Kind == CellKind.Browser;
+
+        _settingsItem.Text = isConfigured
+            ? L.T("셀 설정…", "Cell settings…")
+            : L.T("이 칸에 화면 추가…", "Add content…");
+        _reloadItem.Available = isBrowser;
+        _restartItem.Available = isConfigured;
+        _clearItem.Available = isConfigured;
+
+        if (_range is { } range)
+        {
+            int rangeCount = (range.Bottom - range.Top + 1) * (range.Right - range.Left + 1);
+            _mergeItem.Available = true;
+            _mergeItem.Text = L.T($"선택한 {rangeCount}칸 합치기", $"Merge {rangeCount} cells");
+        }
+        else
+        {
+            _mergeItem.Available = false;
+        }
         _unmergeItem.Available = _range is null && _preset.MergeAt(index) is not null;
+
         UpdateAdoptUrlItem(index);
         _labelsItem.Checked = S.ShowCellLabels;
-        var menuHost = CellAt(index);
-        _liveItem.Available = menuHost?.Config.Kind == CellKind.Browser;
-        _liveItem.Checked = menuHost?.Config.LiveInGrid == true;
-        var host = CellAt(index);
-        string name = host is null ? string.Empty : host.Config.IsConfigured ? host.HeaderText : L.T("비어 있음", "Empty");
+        _fullScreenItem.Checked = _fullScreen;
+        _liveItem.Available = isBrowser;
+        _liveItem.Checked = host?.Config.LiveInGrid == true;
+
+        string name = host is null ? string.Empty : isConfigured ? host.HeaderText : L.T("비어 있음", "Empty");
         if (name.Length > 40) name = name[..40] + "…";
         _menuHeader.Text = L.T($"셀 {index + 1} · {name}", $"Cell {index + 1} · {name}");
         _resetZoomItem.Available = host?.HasUserZoom == true;
@@ -1989,7 +2154,7 @@ public sealed class MainForm : Form
 
         try
         {
-            var applying = _cells[index].ApplyAsync(updated);
+            var applying = _cells[index].UpdateConfigAsync(updated);
             // The new settings may have turned live-in-grid on or off.
             ApplyPresentation();
             await applying.ConfigureAwait(true);
@@ -2052,10 +2217,7 @@ public sealed class MainForm : Form
             return;
         }
 
-        _preset.Resize(cols, rows);
-        _store.SaveSet(_preset);
-        ShowBanner(L.T($"격자 {cols}×{rows}", $"Grid {cols}×{rows}"));
-        _ = LoadPresetAsync(_preset);
+        ChangeGrid(() => _preset.Resize(cols, rows), L.T($"격자 {cols}×{rows}", $"Grid {cols}×{rows}"));
     }
 
     private void InsertColumn(int index, bool after)
@@ -2134,7 +2296,7 @@ public sealed class MainForm : Form
 
         GridPreset? chosen;
         DialogResult result;
-        using (var dialog = new PresetManagerForm(_store))
+        using (var dialog = new PresetManagerForm(_store, _preset.Id))
         {
             result = RunModal(() => dialog.ShowDialog(this));
             chosen = dialog.Selected;
@@ -2178,23 +2340,24 @@ public sealed class MainForm : Form
     /// <summary>Minimal single-line text prompt; WinForms has no built-in one.</summary>
     private string? Prompt(string caption, string initial)
     {
+        using var promptFont = new Font("Segoe UI", 9f);
         using var form = new Form
         {
             Text = caption,
             FormBorderStyle = FormBorderStyle.FixedDialog,
             StartPosition = FormStartPosition.CenterParent,
-            ClientSize = new Size(360, 108),
+            ClientSize = new Size(Scaled(360), Scaled(108)),
             MinimizeBox = false,
             MaximizeBox = false,
-            Font = new Font("Segoe UI", 9f),
+            Font = promptFont,
         };
-        var box = new TextBox { Text = initial, Bounds = new Rectangle(12, 16, 336, 23) };
-        var ok = new Button { Text = L.T("확인", "OK"), DialogResult = DialogResult.OK, Bounds = new Rectangle(176, 62, 84, 30) };
-        var cancel = new Button { Text = L.T("취소", "Cancel"), DialogResult = DialogResult.Cancel, Bounds = new Rectangle(264, 62, 84, 30) };
+        var box = new TextBox { Text = initial, Bounds = new Rectangle(Scaled(12), Scaled(16), Scaled(336), Scaled(23)) };
+        var ok = new Button { Text = L.T("확인", "OK"), DialogResult = DialogResult.OK, Bounds = new Rectangle(Scaled(176), Scaled(62), Scaled(84), Scaled(30)) };
+        var cancel = new Button { Text = L.T("취소", "Cancel"), DialogResult = DialogResult.Cancel, Bounds = new Rectangle(Scaled(264), Scaled(62), Scaled(84), Scaled(30)) };
         form.Controls.AddRange(new Control[] { box, ok, cancel });
         form.AcceptButton = ok;
         form.CancelButton = cancel;
-        return RunModal(() => form.ShowDialog()) == DialogResult.OK ? box.Text : null;
+        return RunModal(() => form.ShowDialog(this)) == DialogResult.OK ? box.Text : null;
     }
 
     // ------------------------------------------------------------------ shutdown
@@ -2371,6 +2534,9 @@ public sealed class MainForm : Form
             _maintenanceTimer.Dispose();
             _closeZoomTimer.Dispose();
             _closeZoomTip.Dispose();
+            _closeZoom.Region?.Dispose();
+            _closeZoom.Font?.Dispose();
+            _banner.Font?.Dispose();
             _menu.Dispose();
             _store.Dispose();
             _applyCts?.Dispose();

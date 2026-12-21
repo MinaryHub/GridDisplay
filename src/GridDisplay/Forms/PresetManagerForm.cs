@@ -11,7 +11,16 @@ public sealed class PresetManagerForm : Form
     private readonly TextBox _name = new();
     private readonly NumericUpDown _cols = new() { Minimum = 1, Maximum = 12, Value = 3 };
     private readonly NumericUpDown _rows = new() { Minimum = 1, Maximum = 12, Value = 2 };
-    private readonly Label _summary = new() { ForeColor = SystemColors.GrayText, AutoSize = false };
+    private readonly TextBox _summary = new()
+    {
+        Multiline = true,
+        ReadOnly = true,
+        BorderStyle = BorderStyle.None,
+        ScrollBars = ScrollBars.Vertical,
+        ForeColor = SystemColors.GrayText,
+        TabStop = false,
+        WordWrap = false,
+    };
 
     /// <summary>
     /// Set while the form is writing to its own controls, so the resulting change events are
@@ -29,7 +38,7 @@ public sealed class PresetManagerForm : Form
     private GridPreset? _resizeTarget;
     private int _resizeCols, _resizeRows;
 
-    public PresetManagerForm(SetStore store)
+    public PresetManagerForm(SetStore store, string? initialSetId = null)
     {
         _store = store;
         Text = L.T("세트 관리", "Manage sets");
@@ -47,6 +56,12 @@ public sealed class PresetManagerForm : Form
 
         _list.Bounds = new Rectangle(S(12), S(12), S(240), S(320));
         _list.SelectedIndexChanged += (_, _) => LoadSelected();
+        _list.DoubleClick += (_, _) =>
+        {
+            if (Selected is null) return;
+            DialogResult = DialogResult.OK;
+            Close();
+        };
         Controls.Add(_list);
 
         Controls.AddRange(new Control[]
@@ -82,6 +97,7 @@ public sealed class PresetManagerForm : Form
         _rows.ValueChanged += (_, _) => ApplyEdits();
         Controls.Add(_rows);
 
+        _summary.BackColor = BackColor;
         _summary.Bounds = new Rectangle(S(400), S(84), S(208), S(240));
         Controls.Add(_summary);
 
@@ -102,7 +118,7 @@ public sealed class PresetManagerForm : Form
         AcceptButton = apply;
         CancelButton = close;
 
-        Refill(_store.Sets.Count > 0 ? _store.Sets[0].Id : null);
+        Refill(initialSetId ?? (_store.Sets.Count > 0 ? _store.Sets[0].Id : null));
     }
 
     /// <summary>The set the user chose to open, when the dialog returns OK.</summary>
@@ -235,10 +251,45 @@ public sealed class PresetManagerForm : Form
         if (p is null) return;
         if (_resizeCols == p.Columns && _resizeRows == p.Rows) return;
 
+        int dropped = CountConfiguredOutside(p, _resizeCols, _resizeRows);
+        if (dropped > 0 && MessageBox.Show(
+                this,
+                L.T($"격자를 {_resizeCols}×{_resizeRows}로 줄이면 설정된 셀 {dropped}개가 삭제됩니다.\n계속할까요?",
+                    $"Shrinking the grid to {_resizeCols}×{_resizeRows} deletes {dropped} configured cell(s).\nContinue?"),
+                L.T("격자 크기", "Grid size"),
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning) != DialogResult.Yes)
+        {
+            if (ReferenceEquals(p, Selected))
+            {
+                _loading = true;
+                _cols.Value = Math.Clamp(p.Columns, 1, 12);
+                _rows.Value = Math.Clamp(p.Rows, 1, 12);
+                _loading = false;
+            }
+            return;
+        }
+
         p.Resize(_resizeCols, _resizeRows);
         _edited.Add(p);
         RefreshRow(p);
         if (ReferenceEquals(p, Selected)) ShowSummary(p);
+    }
+
+    private static int CountConfiguredOutside(GridPreset p, int cols, int rows)
+    {
+        int oldCols = Math.Max(1, p.Columns), oldRows = Math.Max(1, p.Rows);
+        int count = 0;
+        for (int r = 0; r < oldRows; r++)
+        {
+            for (int c = 0; c < oldCols; c++)
+            {
+                if (r < rows && c < cols) continue;
+                int i = r * oldCols + c;
+                if (i < p.Cells.Count && p.Cells[i].IsConfigured) count++;
+            }
+        }
+        return count;
     }
 
     private void AddPreset()

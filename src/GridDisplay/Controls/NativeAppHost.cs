@@ -283,8 +283,22 @@ public sealed class NativeAppHost : Panel
         {
             try
             {
-                if (!process.WaitForExit(1500) && !process.HasExited)
+                if (process.HasExited)
+                {
+                    // Launcher pattern: the started process already exited while the window it
+                    // opened is still closing. Poll the window briefly without killing a host
+                    // process that may be shared with other windows.
+                    if (child != IntPtr.Zero)
+                    {
+                        var deadline = Environment.TickCount64 + 1500;
+                        while (NativeMethods.IsWindow(child) && Environment.TickCount64 < deadline)
+                            Thread.Sleep(50);
+                    }
+                }
+                else if (!process.WaitForExit(1500) && !process.HasExited)
+                {
                     process.Kill(entireProcessTree: true);
+                }
             }
             catch { }
             finally
