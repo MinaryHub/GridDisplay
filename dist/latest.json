@@ -1,7 +1,7 @@
 {
-  "version": "1.0.19",
-  "url": "https://github.com/MinaryHub/GridDisplay/releases/download/v1.0.19/GridDisplay-1.0.19.zip",
-  "sha256": "3D554866157FD2BAEFB1FC0405737E73857A6E29AA6B3EC2180DD9E1F0F28258",
-  "notes": "칸을 크게 띄워도 로그아웃 방지가 계속 동작, 사이트 안쪽 화면(iframe)까지 적용. / Prevent sign-out keeps working while a cell is zoomed, and now also reaches iframes.",
-  "published": "2026-12-07"
+  "version": "1.0.20",
+  "url": "https://github.com/MinaryHub/GridDisplay/releases/download/v1.0.20/GridDisplay-1.0.20.zip",
+  "sha256": "766150A4242DF1A76DA8E23490F3B894451B82C6655EC194260AE544FDE89BB4",
+  "notes": "버그 수정 및 UI 효율화: 우클릭 메뉴·설정 창 정리, 가벼운 설정·격자 크기 변경 시 무재시작 반영, 커서·최대화 복원·정지 화면 복구 수정. / Bug fixes and UI improvements: streamlined menu and dialogs, zero-reload config and grid resize, fixed cursor, maximize restore, and still-cell recovery.",
+  "published": "2026-12-21"
 }
