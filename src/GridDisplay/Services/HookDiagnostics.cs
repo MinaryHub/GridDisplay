@@ -16,8 +16,7 @@ namespace GridDisplay.Services;
 /// </summary>
 public static class HookDiagnostics
 {
-    private static string LocalRoot { get; } = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GridDisplay");
+    private static string LocalRoot => AppPaths.LocalRoot;
 
     /// <summary>A callback slower than this is worth knowing about; typical is a few microseconds.</summary>
     private const double SlowMilliseconds = 15.0;

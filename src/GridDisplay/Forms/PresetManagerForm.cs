@@ -71,6 +71,8 @@ public sealed class PresetManagerForm : Form
             Button(L.T("삭제", "Delete"), S(264), S(80), (_, _) => DeletePreset()),
             Button(L.T("▲ 위로", "▲ Move up"), S(264), S(130), (_, _) => MovePreset(-1)),
             Button(L.T("▼ 아래로", "▼ Move down"), S(264), S(164), (_, _) => MovePreset(+1)),
+            Button(L.T("가져오기…", "Import…"), S(264), S(214), (_, _) => ImportPresets()),
+            Button(L.T("내보내기…", "Export…"), S(264), S(248), (_, _) => ExportPreset()),
         });
 
         // Alt+Up/Down moves the selected set without leaving the list.
@@ -335,6 +337,90 @@ public sealed class PresetManagerForm : Form
 
         _store.Delete(p);
         Refill(_store.Sets.Count > 0 ? _store.Sets[0].Id : null);
+    }
+
+    private static readonly System.Text.Json.JsonSerializerOptions ExportJsonOptions = new()
+    {
+        WriteIndented = true,
+        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,
+    };
+
+    private void ExportPreset()
+    {
+        FlushResize();
+        var p = Selected;
+        if (p is null) return;
+
+        using var dlg = new SaveFileDialog
+        {
+            Title = L.T("세트 내보내기", "Export set"),
+            Filter = L.T("세트 파일 (*.json)|*.json|모든 파일 (*.*)|*.*", "Set files (*.json)|*.json|All files (*.*)|*.*"),
+            FileName = SetStore.SafeFileName(p.Name) + ".json",
+        };
+        if (dlg.ShowDialog(this) != DialogResult.OK) return;
+
+        try
+        {
+            var json = System.Text.Json.JsonSerializer.Serialize(p, ExportJsonOptions);
+            File.WriteAllText(dlg.FileName, json, new System.Text.UTF8Encoding(false));
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(
+                this,
+                L.T($"세트를 내보내지 못했습니다: {ex.Message}", $"Could not export the set: {ex.Message}"),
+                L.T("세트 내보내기", "Export set"),
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+        }
+    }
+
+    private void ImportPresets()
+    {
+        FlushResize();
+        using var dlg = new OpenFileDialog
+        {
+            Title = L.T("세트 가져오기", "Import sets"),
+            Filter = L.T("세트 파일 (*.json)|*.json|모든 파일 (*.*)|*.*", "Set files (*.json)|*.json|All files (*.*)|*.*"),
+            Multiselect = true,
+        };
+        if (dlg.ShowDialog(this) != DialogResult.OK) return;
+
+        string? lastId = null;
+        var failed = new List<string>();
+        foreach (var path in dlg.FileNames)
+        {
+            try
+            {
+                var set = System.Text.Json.JsonSerializer.Deserialize<GridPreset>(File.ReadAllText(path), ExportJsonOptions);
+                if (set is null)
+                {
+                    failed.Add(Path.GetFileName(path));
+                    continue;
+                }
+                set.Id = Guid.NewGuid().ToString("N");
+                if (string.IsNullOrWhiteSpace(set.Name)) set.Name = Path.GetFileNameWithoutExtension(path);
+                set.Normalize();
+                _store.Add(set);
+                lastId = set.Id;
+            }
+            catch
+            {
+                failed.Add(Path.GetFileName(path));
+            }
+        }
+
+        if (lastId is not null) Refill(lastId);
+        if (failed.Count > 0)
+        {
+            MessageBox.Show(
+                this,
+                L.T($"다음 파일을 읽지 못했습니다:\n{string.Join("\n", failed)}",
+                    $"Could not read the following file(s):\n{string.Join("\n", failed)}"),
+                L.T("세트 가져오기", "Import sets"),
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+        }
     }
 
     /// <summary>A pending resize must survive the dialog closing, however it is dismissed.</summary>

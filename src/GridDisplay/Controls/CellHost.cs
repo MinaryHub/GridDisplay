@@ -141,6 +141,17 @@ public sealed class CellHost : Panel
     private int _recoverAttempts;
     private DateTime _lastRecoverUtc = DateTime.MinValue;
     private bool _needsReload;
+    private bool _rebuildOnRecover;
+
+    private readonly System.Windows.Forms.Timer _netRetryTimer = new();
+    private int _netRetryAttempts;
+    private static readonly int[] NetRetryBackoffSeconds = { 5, 10, 20, 30, 60, 120 };
+
+    /// <summary>True when this browser cell hit a navigation or process failure and has not recovered yet.</summary>
+    public bool HasFault { get; private set; }
+
+    /// <summary>True when this program cell's hosted window closed or exited unexpectedly.</summary>
+    public bool IsProgramClosed { get; private set; }
 
     public CellHost(int index, CellConfig config)
     {
@@ -166,6 +177,12 @@ public sealed class CellHost : Panel
 
         _stillTimer.Tick += (_, _) =>
         {
+            // Normalize after the initial per-cell stagger delay.
+            if (StillRefreshMinutes > 0)
+            {
+                int targetMs = (int)TimeSpan.FromMinutes(StillRefreshMinutes).TotalMilliseconds;
+                if (_stillTimer.Interval != targetMs) _stillTimer.Interval = targetMs;
+            }
             if (!_stillWanted || !Visible) return;
             if (RefreshAllowed is not null && !RefreshAllowed()) return;
             _ = RefreshStillAsync(reload: true, settleMs: 4000);
@@ -183,9 +200,27 @@ public sealed class CellHost : Panel
             Reload();
         };
 
+        _netRetryTimer.Tick += (_, _) =>
+        {
+            _netRetryTimer.Stop();
+            if (_web is null || !_webReady || _takingInput) return;
+            if (!Visible)
+            {
+                _needsReload = true;
+                return;
+            }
+            Reload();
+        };
+
         _recoverTimer.Tick += (_, _) =>
         {
             _recoverTimer.Stop();
+            if (_rebuildOnRecover)
+            {
+                _rebuildOnRecover = false;
+                _ = RebuildAfterCrashAsync();
+                return;
+            }
             if (_web is null || !_webReady) return;
             try
             {
@@ -212,6 +247,26 @@ public sealed class CellHost : Panel
                 _placeholder.BringToFront();
             }
         };
+    }
+
+    private async Task RebuildAfterCrashAsync()
+    {
+        if (IsDisposed || Config.Kind != CellKind.Browser) return;
+        var config = Config;
+        int attempts = _recoverAttempts;
+        var lastUtc = _lastRecoverUtc;
+
+        Release();
+        Config = config;
+        _recoverAttempts = attempts;
+        _lastRecoverUtc = lastUtc;
+        HasFault = true;
+
+        _cts = new CancellationTokenSource();
+        StatusText = L.T("브라우저를 다시 시작하는 중…", "Restarting browser…");
+        _placeholder.BringToFront();
+        await StartBrowserAsync(config, _cts.Token).ConfigureAwait(true);
+        Services.HealthMonitor.Event($"Cell {Index + 1} browser rebuilt after crash (attempt {_recoverAttempts})");
     }
 
     /// <summary>
@@ -282,8 +337,13 @@ public sealed class CellHost : Panel
         // previous content should not count against the new one.
         _recoverTimer.Stop();
         _recoverAttempts = 0;
+        _rebuildOnRecover = false;
+        _netRetryTimer.Stop();
+        _netRetryAttempts = 0;
         _refreshTimer.Stop();
         _needsReload = false;
+        HasFault = false;
+        IsProgramClosed = false;
 
         _cts = new CancellationTokenSource();
         var ct = _cts.Token;
@@ -409,19 +469,59 @@ public sealed class CellHost : Panel
 
     public static bool TrimBrowserMemory { get; set; }
 
+    private static Task<CoreWebView2Environment>? _sharedEnvTask;
+    private static string _sharedEnvKey = string.Empty;
+
+    /// <summary>Warm up the shared WebView2 environment in the background before cells start creating views.</summary>
+    public static void PrewarmEnvironment() => _ = GetSharedEnvironmentAsync();
+
+    private static Task<CoreWebView2Environment> GetSharedEnvironmentAsync()
+    {
+        var dataDir = SetStore.WebViewDataDirectory;
+        var args = BrowserArguments ?? string.Empty;
+        var key = dataDir + "\n" + args;
+
+        if (_sharedEnvTask is { } existing && _sharedEnvKey == key && !existing.IsFaulted && !existing.IsCanceled)
+            return existing;
+
+        _sharedEnvKey = key;
+        var options = new CoreWebView2EnvironmentOptions
+        {
+            AdditionalBrowserArguments = args,
+        };
+        var task = CoreWebView2Environment.CreateAsync(browserExecutableFolder: null, userDataFolder: dataDir, options: options);
+        _sharedEnvTask = task;
+
+        _ = task.ContinueWith(t =>
+        {
+            if (t.IsFaulted || t.IsCanceled)
+            {
+                if (ReferenceEquals(_sharedEnvTask, task)) _sharedEnvTask = null;
+                return;
+            }
+            try
+            {
+                var env = t.Result;
+                env.BrowserProcessExited += (_, _) =>
+                {
+                    if (ReferenceEquals(_sharedEnvTask, task)) _sharedEnvTask = null;
+                };
+            }
+            catch
+            {
+                if (ReferenceEquals(_sharedEnvTask, task)) _sharedEnvTask = null;
+            }
+        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+
+        return task;
+    }
+
     private async Task StartBrowserAsync(CellConfig config, CancellationToken ct)
     {
         var view = new WebView2
         {
             Dock = DockStyle.Fill,
             DefaultBackgroundColor = Color.FromArgb(24, 24, 27),
-            CreationProperties = new CoreWebView2CreationProperties
-            {
-                UserDataFolder = SetStore.WebViewDataDirectory,
-                // Per-cell profiles let two cells stay signed in to the same site as different users.
-                ProfileName = string.IsNullOrWhiteSpace(config.ProfileName) ? null : config.ProfileName,
-                AdditionalBrowserArguments = BrowserArguments,
-            },
         };
         _web = view;
         Controls.Add(view);
@@ -430,7 +530,21 @@ public sealed class CellHost : Panel
 
         try
         {
-            await view.EnsureCoreWebView2Async().ConfigureAwait(true);
+            var env = await GetSharedEnvironmentAsync().ConfigureAwait(true);
+            if (ct.IsCancellationRequested || view.IsDisposed) return;
+
+            var profile = config.ProfileName?.Trim();
+            if (!string.IsNullOrEmpty(profile))
+            {
+                // Per-cell profiles let two cells stay signed in to the same site as different users.
+                var controllerOptions = env.CreateCoreWebView2ControllerOptions();
+                controllerOptions.ProfileName = profile;
+                await view.EnsureCoreWebView2Async(env, controllerOptions).ConfigureAwait(true);
+            }
+            else
+            {
+                await view.EnsureCoreWebView2Async(env).ConfigureAwait(true);
+            }
 
             // Deliberately NOT set to Low here. This asks the browser to release what a WebView
             // is holding, which is right for one nobody is looking at and wrong for one that is
@@ -450,6 +564,8 @@ public sealed class CellHost : Panel
                              "Microsoft Edge WebView2 Runtime을 설치하세요.",
                              "Could not initialize the WebView2 runtime.\n" +
                              "Install the Microsoft Edge WebView2 Runtime.") + "\n\n" + ex.Message;
+            HasFault = true;
+            TitleChanged?.Invoke(this);
             return;
         }
 
@@ -464,7 +580,18 @@ public sealed class CellHost : Panel
         core.NewWindowRequested += (_, e) =>
         {
             e.Handled = true;
-            if (!string.IsNullOrEmpty(e.Uri)) core.Navigate(e.Uri);
+            if (!string.IsNullOrWhiteSpace(e.Uri) && !e.Uri.Equals("about:blank", StringComparison.OrdinalIgnoreCase))
+                core.Navigate(e.Uri);
+        };
+
+        // Never leave desktop notification prompts stuck open on an unattended wall.
+        core.PermissionRequested += (_, e) =>
+        {
+            if (e.PermissionKind == CoreWebView2PermissionKind.Notifications)
+            {
+                e.State = CoreWebView2PermissionState.Deny;
+                e.Handled = true;
+            }
         };
 
         core.SourceChanged += (_, _) =>
@@ -504,6 +631,31 @@ public sealed class CellHost : Panel
             _appliedZoom = 0;
             ApplyZoom();
             _loadWaiter?.TrySetResult(e.IsSuccess);
+
+            if (e.WebErrorStatus == CoreWebView2WebErrorStatus.OperationCanceled) return;
+
+            if (!e.IsSuccess)
+            {
+                HasFault = true;
+                TitleChanged?.Invoke(this);
+                if (!_firstLoadDone && !Visible) Freeze();
+                if (!_takingInput && _netRetryAttempts < NetRetryBackoffSeconds.Length)
+                {
+                    int waitSec = NetRetryBackoffSeconds[_netRetryAttempts++];
+                    _netRetryTimer.Stop();
+                    _netRetryTimer.Interval = waitSec * 1000;
+                    _netRetryTimer.Start();
+                    Services.HealthMonitor.Event($"Cell {Index + 1} navigation failed ({e.WebErrorStatus}); retrying in {waitSec}s · {Describe()}");
+                }
+                return;
+            }
+
+            bool clearedFault = HasFault;
+            HasFault = false;
+            _netRetryAttempts = 0;
+            _netRetryTimer.Stop();
+            if (clearedFault) TitleChanged?.Invoke(this);
+
             if (!_firstLoadDone)
             {
                 // The first picture can only be taken once there is a page to take it of.
@@ -511,7 +663,6 @@ public sealed class CellHost : Panel
                 // Also when hidden behind a zoom: RefreshStillAsync puts an unseen page to sleep.
                 if (_stillWanted || !Visible) _ = RefreshStillAsync(reload: false, settleMs: 4000);
             }
-            if (!e.IsSuccess) return;
             _ = CheckLoginAsync(_navUserInitiated);
             _ = PersistSessionCookiesAsync();
         };
@@ -540,8 +691,15 @@ public sealed class CellHost : Panel
         if (_placeholder.Visible) _placeholder.BringToFront();
         host.ChildLost += _ =>
         {
+            IsProgramClosed = true;
             StatusText = L.T("프로그램 창이 종료되었습니다.\n우클릭 → 다시 시작", "The program window has closed.\nRight-click → Restart cell");
             _placeholder.BringToFront();
+            TitleChanged?.Invoke(this);
+        };
+        host.TitleChanged += title =>
+        {
+            LiveTitle = title;
+            TitleChanged?.Invoke(this);
         };
 
         string? error;
@@ -556,11 +714,15 @@ public sealed class CellHost : Panel
 
         if (error is not null)
         {
+            HasFault = true;
             StatusText = error;
             _placeholder.BringToFront();
+            TitleChanged?.Invoke(this);
         }
         else
         {
+            HasFault = false;
+            IsProgramClosed = false;
             StatusText = string.Empty;
             LiveTitle = NativeMethods.GetWindowTitle(host.ChildHandle);
             TitleChanged?.Invoke(this);
@@ -743,11 +905,13 @@ public sealed class CellHost : Panel
         // error that nothing ever cleared, over pages that were working fine.
         if (!renderer && kind != CoreWebView2ProcessFailedKind.BrowserProcessExited) return;
 
+        HasFault = true;
+        TitleChanged?.Invoke(this);
+
         if (!renderer)
         {
-            StatusText = L.T($"브라우저 프로세스 오류: {kind}", $"Browser process error: {kind}");
-            _placeholder.BringToFront();
-            return;
+            _sharedEnvTask = null;
+            _rebuildOnRecover = true;
         }
 
         // A crash that arrives long after the last one is a fresh incident, not a loop.
@@ -758,6 +922,7 @@ public sealed class CellHost : Panel
         const int maxAttempts = 5;
         if (_recoverAttempts > maxAttempts)
         {
+            _rebuildOnRecover = false;
             StatusText = L.T($"화면을 되살리지 못했습니다 ({kind}). 셀 다시 시작을 눌러 주세요.",
                 $"Could not recover the page ({kind}). Choose Restart cell.");
             _placeholder.BringToFront();
@@ -936,7 +1101,7 @@ public sealed class CellHost : Panel
         StartStillTimer();
         // Coming back from a zoom: the page has to settle at its new size and zoom before the
         // picture is taken. Before the first load there is nothing to take; that waits for it.
-        if (_firstLoadDone) _ = RefreshStillAsync(reload: false, settleMs: 800);
+        if (_firstLoadDone) _ = RefreshStillAsync(reload: false, settleMs: 800 + Math.Min(_index, 10) * 100);
     }
 
     /// <summary>
@@ -955,10 +1120,19 @@ public sealed class CellHost : Panel
         Freeze();
     }
 
+    /// <summary>Apply a changed <see cref="StillRefreshMinutes"/> to this cell's timer right away.</summary>
+    public void SyncStillTimer()
+    {
+        _stillTimer.Stop();
+        if (_stillWanted && _webReady) StartStillTimer();
+    }
+
     private void StartStillTimer()
     {
         if (StillRefreshMinutes <= 0 || _stillTimer.Enabled) return;
-        _stillTimer.Interval = (int)TimeSpan.FromMinutes(StillRefreshMinutes).TotalMilliseconds;
+        int baseMs = (int)TimeSpan.FromMinutes(StillRefreshMinutes).TotalMilliseconds;
+        int staggerMs = (_index % 12) * 3500;
+        _stillTimer.Interval = baseMs + staggerMs;
         _stillTimer.Start();
     }
 
@@ -994,6 +1168,7 @@ public sealed class CellHost : Panel
 
         try
         {
+            bool loadOk = true;
             if (reload)
             {
                 _loadWaiter = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1004,7 +1179,13 @@ public sealed class CellHost : Panel
                     FinishFailedStillCapture(gen, web);
                     return;
                 }
-                await Task.WhenAny(_loadWaiter.Task, Task.Delay(30000)).ConfigureAwait(true);
+                var finished = await Task.WhenAny(_loadWaiter.Task, Task.Delay(30000)).ConfigureAwait(true);
+                loadOk = finished == _loadWaiter.Task && _loadWaiter.Task.Result;
+            }
+            if (!loadOk && _still.Image is not null)
+            {
+                FinishFailedStillCapture(gen, web);
+                return;
             }
             await Task.Delay(settleMs).ConfigureAwait(true);
             if (gen != _stillGen || !_stillWanted || web != _web) return;
@@ -1021,9 +1202,15 @@ public sealed class CellHost : Panel
                 .ConfigureAwait(true);
             if (gen != _stillGen || !_stillWanted || web != _web) return;
 
-            stream.Position = 0;
-            Bitmap frame;
-            using (var decoded = Image.FromStream(stream)) frame = new Bitmap(decoded);
+            var bytes = stream.ToArray();
+            var targetSize = ClientSize;
+            var frame = await Task.Run(() => DecodePreviewBitmap(bytes, targetSize)).ConfigureAwait(true);
+            if (gen != _stillGen || !_stillWanted || web != _web)
+            {
+                frame.Dispose();
+                return;
+            }
+
             var old = _still.Image;
             _still.Image = frame;
             old?.Dispose();
@@ -1033,6 +1220,30 @@ public sealed class CellHost : Panel
         {
             FinishFailedStillCapture(gen, web);
         }
+    }
+
+    private static Bitmap DecodePreviewBitmap(byte[] jpegBytes, Size targetSize)
+    {
+        using var ms = new MemoryStream(jpegBytes, writable: false);
+        using var decoded = Image.FromStream(ms);
+
+        int w = decoded.Width, h = decoded.Height;
+        // Downscale to the cell size (never upscale) so GDI+ paints 1:1 on the UI thread.
+        if (targetSize.Width > 0 && targetSize.Height > 0 && (w > targetSize.Width || h > targetSize.Height))
+        {
+            double scale = Math.Min((double)targetSize.Width / w, (double)targetSize.Height / h);
+            w = Math.Max(1, (int)Math.Round(w * scale));
+            h = Math.Max(1, (int)Math.Round(h * scale));
+        }
+
+        var bitmap = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+        using var g = Graphics.FromImage(bitmap);
+        g.CompositingMode = System.Drawing.Drawing2D.CompositingMode.SourceCopy;
+        g.InterpolationMode = w < decoded.Width || h < decoded.Height
+            ? System.Drawing.Drawing2D.InterpolationMode.Bilinear
+            : System.Drawing.Drawing2D.InterpolationMode.NearestNeighbor;
+        g.DrawImage(decoded, new Rectangle(0, 0, w, h));
+        return bitmap;
     }
 
     private void FinishFailedStillCapture(int gen, WebView2 web)
@@ -1150,6 +1361,7 @@ public sealed class CellHost : Panel
     {
         Release();
         _recoverTimer.Stop();
+        _netRetryTimer.Stop();
         _refreshTimer.Stop();
     }
 
@@ -1157,6 +1369,11 @@ public sealed class CellHost : Panel
     {
         _keepAlive.Stop();
         _cookieTimer.Stop();
+        _netRetryTimer.Stop();
+        _netRetryAttempts = 0;
+        _rebuildOnRecover = false;
+        HasFault = false;
+        IsProgramClosed = false;
         _frames.Clear();
         _returnTo = null;
         _needsReload = false;
@@ -1208,6 +1425,7 @@ public sealed class CellHost : Panel
             _cookieTimer.Dispose();
             _stillTimer.Dispose();
             _recoverTimer.Dispose();
+            _netRetryTimer.Dispose();
             _refreshTimer.Dispose();
         }
         base.Dispose(disposing);

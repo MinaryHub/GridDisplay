@@ -19,8 +19,7 @@ namespace GridDisplay.Services;
 /// </summary>
 public static class UpdateInstaller
 {
-    private static string LocalRoot { get; } = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GridDisplay");
+    private static string LocalRoot => AppPaths.LocalRoot;
 
     public const string ApplySwitch = "--apply-update";
     public const string ExeName = "GridDisplay.exe";
@@ -119,6 +118,7 @@ public static class UpdateInstaller
         info.ArgumentList.Add(ApplySwitch);
         info.ArgumentList.Add(Environment.ProcessId.ToString());
         info.ArgumentList.Add(InstallDirectory);
+        AppPaths.AppendLaunchArguments(info.ArgumentList);
 
         Process.Start(info);
     }
@@ -148,12 +148,14 @@ public static class UpdateInstaller
             CopyOver(source, target);
 
             var installedExe = Path.Combine(target, ExeName);
-            Process.Start(new ProcessStartInfo
+            var relaunch = new ProcessStartInfo
             {
                 FileName = installedExe,
                 WorkingDirectory = target,
                 UseShellExecute = false,
-            });
+            };
+            AppPaths.AppendLaunchArguments(relaunch.ArgumentList);
+            Process.Start(relaunch);
 
             Log($"Update applied: {source} -> {target}");
         }

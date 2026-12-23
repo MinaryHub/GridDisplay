@@ -32,6 +32,12 @@ public sealed record UpdateCheckResult(UpdateStatus Status, Version? Latest, str
     /// checking it but us.
     /// </summary>
     public string? Sha256 { get; init; }
+
+    /// <summary>Optional release notes from update.json / latest.json.</summary>
+    public string? Notes { get; init; }
+
+    /// <summary>Optional publish date string from update.json / latest.json.</summary>
+    public string? Published { get; init; }
 }
 
 public enum UpdateApplyOutcome
@@ -62,7 +68,8 @@ public sealed record UpdateApplyResult(UpdateApplyOutcome Outcome, string Messag
 ///      which the OS check below never reveals;
 ///   2. no URL but MSIX identity — ask Windows, which remembers the .appinstaller the package was
 ///      installed from. Zero configuration, but answers only "newer / not newer";
-///   3. neither — the feature stays dormant and the UI says why.
+///   3. unpackaged (.exe / zip) with no URL — falls back to the official GitHub Releases
+///      <see cref="DefaultFeedUrl"/> so auto-updates work out of the box.
 ///
 /// Nothing here ever throws at the caller. A display wall that dies because a web request failed
 /// is a worse outcome than a wall running last week's build, so every path returns a result
@@ -70,6 +77,9 @@ public sealed record UpdateApplyResult(UpdateApplyOutcome Outcome, string Messag
 /// </summary>
 public sealed class UpdateService
 {
+    /// <summary>Official release manifest used when an unpackaged install leaves the feed URL blank.</summary>
+    public const string DefaultFeedUrl = "https://github.com/MinaryHub/GridDisplay/releases/latest/download/latest.json";
+
     /// <summary>Application Id from the package manifest; keep in sync with packaging\AppxManifest.xml.</summary>
     private const string AppId = "GridDisplay";
 
@@ -113,9 +123,7 @@ public sealed class UpdateService
         var feed = (_state.UpdateFeedUrl ?? string.Empty).Trim();
         if (feed.Length > 0) return await CheckFeedAsync(feed, ct).ConfigureAwait(true);
         if (AppVersion.IsPackaged) return await CheckWithWindowsAsync().ConfigureAwait(true);
-        return new UpdateCheckResult(UpdateStatus.NotConfigured, null, null,
-            L.T("업데이트 주소가 설정되지 않았습니다. .appinstaller 또는 update.json 주소를 입력하세요.",
-                "No update address is set. Enter an .appinstaller or update.json address."));
+        return await CheckFeedAsync(DefaultFeedUrl, ct).ConfigureAwait(true);
     }
 
     // ------------------------------------------------------------------ Store
@@ -171,14 +179,14 @@ public sealed class UpdateService
 
         try
         {
-            var (latest, source, sha256) = body.TrimStart().StartsWith('<')
+            var (latest, source, sha256, notes, published) = body.TrimStart().StartsWith('<')
                 ? ParseAppInstaller(body, uri)
                 : ParseJsonFeed(body, uri);
 
             if (latest is null)
                 return new UpdateCheckResult(UpdateStatus.Failed, null, null, L.T("업데이트 정보에서 버전을 찾을 수 없습니다.", "No version found in the update information."));
 
-            return Compare(latest, source) with { Sha256 = sha256 };
+            return Compare(latest, source) with { Sha256 = sha256, Notes = notes, Published = published };
         }
         catch (Exception ex)
         {
@@ -191,7 +199,7 @@ public sealed class UpdateService
     /// name, so a feed authored against any of the several AppInstaller XML namespaces still
     /// parses — that namespace changes with the Windows release the file was authored for.
     /// </summary>
-    private static (Version? Latest, string Source, string? Sha256) ParseAppInstaller(string xml, Uri feedUri)
+    private static (Version? Latest, string Source, string? Sha256, string? Notes, string? Published) ParseAppInstaller(string xml, Uri feedUri)
     {
         var root = XDocument.Parse(xml).Root ?? throw new InvalidDataException(L.T("빈 .appinstaller 파일입니다.", "The .appinstaller file is empty."));
 
@@ -203,16 +211,16 @@ public sealed class UpdateService
         var declared = root.Attribute("Uri")?.Value;
         var source = string.IsNullOrWhiteSpace(declared) ? feedUri.ToString() : declared!;
         // An .appinstaller carries no hash: MSIX is signed, and Windows checks the signature.
-        return (version, source, null);
+        return (version, source, null, null, null);
     }
 
-    private static (Version? Latest, string Source, string? Sha256) ParseJsonFeed(string json, Uri feedUri)
+    private static (Version? Latest, string Source, string? Sha256, string? Notes, string? Published) ParseJsonFeed(string json, Uri feedUri)
     {
         using var doc = JsonDocument.Parse(json);
         var root = doc.RootElement;
         var version = ParseVersion(Text(root, "version") ?? Text(root, "latestVersion"));
         var source = Text(root, "appInstallerUrl") ?? Text(root, "url") ?? Text(root, "packageUrl") ?? feedUri.ToString();
-        return (version, source, Text(root, "sha256"));
+        return (version, source, Text(root, "sha256"), Text(root, "notes"), Text(root, "published"));
 
         static string? Text(JsonElement obj, string name) =>
             obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String

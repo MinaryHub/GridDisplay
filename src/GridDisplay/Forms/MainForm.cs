@@ -44,6 +44,9 @@ public sealed class MainForm : Form
     /// </summary>
     private ToolStripMenuItem _settingsItem = null!;
     private ToolStripMenuItem _reloadItem = null!;
+    private ToolStripMenuItem _reloadAllItem = null!;
+    private ToolStripMenuItem _copyItem = null!;
+    private ToolStripMenuItem _pasteItem = null!;
     private ToolStripMenuItem _adoptUrlItem = null!;
     /// <summary>Shown only on a cell the user has zoomed with Ctrl+wheel.</summary>
     private ToolStripMenuItem _resetZoomItem = null!;
@@ -57,6 +60,8 @@ public sealed class MainForm : Form
     private ToolStripMenuItem _resetWeightsItem = null!;
     private ToolStripMenuItem _fullScreenItem = null!;
     private ToolStripMenuItem _clearItem = null!;
+
+    private CellConfig? _copiedCell;
 
     private GridPreset _preset = null!;
     private CancellationTokenSource? _applyCts;
@@ -132,6 +137,7 @@ public sealed class MainForm : Form
 
         var screen = Screen.PrimaryScreen ?? Screen.AllScreens[0];
         Bounds = Rectangle.Inflate(screen.WorkingArea, -60, -60);
+        RestoreWindowPlacement();
 
         BuildBanner();
         BuildMenu();
@@ -146,6 +152,49 @@ public sealed class MainForm : Form
         Resize += (_, _) => Relayout();
     }
 
+    private void RestoreWindowPlacement()
+    {
+        var w = S.Window;
+        if (w is null || w.Width < MinimumSize.Width || w.Height < MinimumSize.Height) return;
+        var rect = new Rectangle(w.X, w.Y, w.Width, w.Height);
+        bool onScreen = false;
+        foreach (var scr in Screen.AllScreens)
+        {
+            var hit = Rectangle.Intersect(rect, scr.WorkingArea);
+            if (hit.Width >= 100 && hit.Height >= 80)
+            {
+                onScreen = true;
+                break;
+            }
+        }
+        if (!onScreen) return;
+        Bounds = rect;
+        _restoreBounds = rect;
+        if (w.Maximized)
+        {
+            _restoreState = FormWindowState.Maximized;
+            if (!S.StartFullScreen) WindowState = FormWindowState.Maximized;
+        }
+    }
+
+    private void CaptureWindowPlacement()
+    {
+        if (_setFromCommandLine && !AppPaths.HasProfile) return;
+        var normalBounds = _fullScreen
+            ? _restoreBounds
+            : WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+        bool maximized = (_fullScreen ? _restoreState : WindowState) == FormWindowState.Maximized;
+        if (normalBounds.Width < MinimumSize.Width || normalBounds.Height < MinimumSize.Height) return;
+        S.Window = new WindowPlacement
+        {
+            X = normalBounds.X,
+            Y = normalBounds.Y,
+            Width = normalBounds.Width,
+            Height = normalBounds.Height,
+            Maximized = maximized,
+        };
+    }
+
     /// <summary>
     /// A move changes no size, so no Relayout runs — but the hook hit-tests in screen
     /// coordinates, and a map left at the old position would let clicks through to the hosted
@@ -154,6 +203,7 @@ public sealed class MainForm : Form
     protected override void OnMove(EventArgs e)
     {
         base.OnMove(e);
+        if (_deferLayout > 0 || WindowState == FormWindowState.Minimized) return;
         PublishHitTestMap();
     }
 
@@ -213,6 +263,9 @@ public sealed class MainForm : Form
         var ct = _applyCts.Token;
 
         preset.Normalize();
+        if (preset.Cells.Any(c => c.Kind == CellKind.Browser))
+            CellHost.PrewarmEnvironment();
+
         _preset = preset;
         if (!_setFromCommandLine)
         {
@@ -247,7 +300,7 @@ public sealed class MainForm : Form
     }
 
     /// <summary>
-    /// Start <paramref name="indices"/> staggered 120ms apart, then wait for all of them.
+    /// Start <paramref name="indices"/> staggered 60ms apart, then wait for all of them.
     ///
     /// The work is pinned as (host, config) pairs up front, and each is checked again just before
     /// it starts: the stagger leaves seconds in which the user can insert a column, merge, swap or
@@ -269,7 +322,7 @@ public sealed class MainForm : Form
             if (!StillStartable(preset, host, config)) continue;
             pending.Add(host.ApplyAsync(config));
             if (presentEach) ApplyPresentation();
-            try { await Task.Delay(120, ct).ConfigureAwait(true); }
+            try { await Task.Delay(60, ct).ConfigureAwait(true); }
             catch (OperationCanceledException) { break; }
         }
 
@@ -762,15 +815,18 @@ public sealed class MainForm : Form
 
         if (_interactive || _zoomed >= 0 || _cells.Count == 0) return;
 
+        var clip = e.ClipRectangle;
         for (int i = 0; i < _cells.Count; i++)
         {
             if (!_cells[i].Visible) continue;
-            if (LabelStripHeight > 0) DrawCellLabel(e.Graphics, e.ClipRectangle, i);
+            var slot = CellSlot(i);
+            if (!Rectangle.Inflate(slot, 4, 4).IntersectsWith(clip)) continue;
+            if (LabelStripHeight > 0) DrawCellLabel(e.Graphics, clip, i);
             var pen = _dragFrom >= 0
                 ? i == _dragOver && i != _dragFrom ? DropTargetPen : i == _dragFrom ? DragSourcePen : IdlePen
                 : i == _hover ? HoverPen : i == _selected ? SelectedPen : IdlePen;
             int inflate = (int)Math.Ceiling(pen.Width / 2f);
-            var r = Rectangle.Inflate(CellSlot(i), inflate, inflate);
+            var r = Rectangle.Inflate(slot, inflate, inflate);
             e.Graphics.DrawRectangle(pen, r.Left, r.Top, r.Width - 1, r.Height - 1);
         }
 
@@ -799,6 +855,7 @@ public sealed class MainForm : Form
     private static readonly Color LabelOnColor = Color.FromArgb(63, 182, 139);
     private static readonly SolidBrush LabelStripBrush = new(LabelStripColor);
     private static readonly SolidBrush BadgeLiveBrush = new(Color.FromArgb(240, 120, 110));
+    private static readonly SolidBrush BadgeWarnBrush = new(Color.FromArgb(240, 185, 80));
     private static readonly SolidBrush BadgeZoomBrush = new(AccentColor);
     private static readonly SolidBrush BadgeDimBrush = new(LabelDimColor);
     private static readonly SolidBrush BadgeOnBrush = new(LabelOnColor);
@@ -855,7 +912,13 @@ public sealed class MainForm : Form
     private static IEnumerable<(string Text, Brush Brush)> CellBadges(CellHost cell)
     {
         var c = cell.Config;
+        if (c.Kind == CellKind.Program)
+        {
+            if (cell.IsProgramClosed) yield return (L.T("종료됨", "Closed"), BadgeLiveBrush);
+            yield break;
+        }
         if (c.Kind != CellKind.Browser) yield break;
+        if (cell.HasFault) yield return (L.T("재시도", "Retry"), BadgeWarnBrush);
         if (c.LiveInGrid) yield return (L.T("실시간", "Live"), BadgeLiveBrush);
         if (cell.HasUserZoom) yield return (L.T($"배율 {c.ZoomScale * 100:0}%", $"Zoom {c.ZoomScale * 100:0}%"), BadgeZoomBrush);
         if (c.RefreshMinutes > 0) yield return (L.T($"{c.RefreshMinutes}분", $"{c.RefreshMinutes} min"), BadgeDimBrush);
@@ -1159,6 +1222,43 @@ public sealed class MainForm : Form
                 Post(() => ActivateCell(_selected));
                 return true;
 
+            case Keys.F2:
+                if (_zoomed >= 0) return false;
+                Post(() => EditCell(_selected));
+                return true;
+
+            case Keys.F5:
+                Post(() => CellAt(_selected)?.Reload());
+                return true;
+
+            case Keys.Delete:
+                if (_zoomed >= 0) return false;
+                Post(() =>
+                {
+                    if (CellAt(_selected)?.Config.IsConfigured == true) ClearCell(_selected);
+                });
+                return true;
+
+            case Keys.Apps:
+                if (_zoomed >= 0) return false;
+                Post(() => OpenMenuForCell(_selected));
+                return true;
+
+            case Keys.Tab:
+                if (_zoomed >= 0) return false;
+                Post(() => CycleSelection(+1));
+                return true;
+
+            case Keys.Home:
+                if (_zoomed >= 0) return false;
+                Post(() => JumpSelection(last: false));
+                return true;
+
+            case Keys.End:
+                if (_zoomed >= 0) return false;
+                Post(() => JumpSelection(last: true));
+                return true;
+
             case Keys.Left:
             case Keys.Right:
             case Keys.Up:
@@ -1173,13 +1273,35 @@ public sealed class MainForm : Form
 
         }
 
-        // Shift+arrows grow the range from the selected cell, as in a spreadsheet.
-        if ((key & Keys.Modifiers) == Keys.Shift &&
-            (key & Keys.KeyCode) is Keys.Left or Keys.Right or Keys.Up or Keys.Down)
+        if ((key & Keys.Modifiers) == Keys.Alt && (key & Keys.KeyCode) == Keys.Enter && _zoomed < 0)
         {
-            if (_zoomed >= 0) return false;
-            var arrow = key & Keys.KeyCode;
-            Post(() => ExtendRangeBy(arrow));
+            Post(() => EditCell(_selected));
+            return true;
+        }
+
+        if ((key & Keys.Modifiers) == Keys.Shift && _zoomed < 0)
+        {
+            var code = key & Keys.KeyCode;
+            if (code is Keys.Left or Keys.Right or Keys.Up or Keys.Down)
+            {
+                Post(() => ExtendRangeBy(code));
+                return true;
+            }
+            if (code == Keys.Tab)
+            {
+                Post(() => CycleSelection(-1));
+                return true;
+            }
+            if (code == Keys.F10)
+            {
+                Post(() => OpenMenuForCell(_selected));
+                return true;
+            }
+        }
+
+        if ((key & Keys.Modifiers) == (Keys.Control | Keys.Shift) && (key & Keys.KeyCode) == Keys.R)
+        {
+            Post(() => _ = ReloadAllCellsAsync());
             return true;
         }
 
@@ -1200,12 +1322,71 @@ public sealed class MainForm : Form
                 Post(() => CellAt(_selected)?.Reload());
                 return true;
             }
+            if (code == Keys.C && _zoomed < 0)
+            {
+                Post(() => CopyCell(_selected));
+                return true;
+            }
+            if (code == Keys.V && _zoomed < 0)
+            {
+                Post(() => PasteCell(_selected));
+                return true;
+            }
         }
 
         return false;
     }
 
     private CellHost? CellAt(int index) => index >= 0 && index < _cells.Count ? _cells[index] : null;
+
+    private void CycleSelection(int delta)
+    {
+        if (_cells.Count == 0 || _preset is null) return;
+        var visible = new List<int>();
+        for (int i = 0; i < _cells.Count; i++)
+            if (!_preset.IsCovered(i)) visible.Add(i);
+        if (visible.Count == 0) return;
+
+        int pos = visible.IndexOf(_selected);
+        int nextPos = pos < 0 ? 0 : (pos + delta + visible.Count) % visible.Count;
+        SelectSingleCell(visible[nextPos]);
+    }
+
+    private void JumpSelection(bool last)
+    {
+        if (_cells.Count == 0 || _preset is null) return;
+        int target = -1;
+        if (last)
+        {
+            for (int i = _cells.Count - 1; i >= 0; i--)
+                if (!_preset.IsCovered(i)) { target = i; break; }
+        }
+        else
+        {
+            for (int i = 0; i < _cells.Count; i++)
+                if (!_preset.IsCovered(i)) { target = i; break; }
+        }
+        if (target >= 0) SelectSingleCell(target);
+    }
+
+    private void SelectSingleCell(int index)
+    {
+        ClearRange();
+        if (index == _selected) return;
+        int previous = _selected;
+        _selected = index;
+        InvalidateCellFrame(previous);
+        InvalidateCellFrame(_selected);
+    }
+
+    private void OpenMenuForCell(int index)
+    {
+        var cell = CellAt(index);
+        if (cell is null) return;
+        var slot = CellSlot(index);
+        var screen = PointToScreen(new Point(slot.Left + Math.Min(Scaled(24), slot.Width / 2), slot.Top + Math.Min(Scaled(24), slot.Height / 2)));
+        ShowCellMenu(index, screen);
+    }
 
     private void MoveSelection(Keys key)
     {
@@ -1567,6 +1748,7 @@ public sealed class MainForm : Form
     {
         SetFullScreen(!_fullScreen);
         S.StartFullScreen = _fullScreen;
+        CaptureWindowPlacement();
         _store.SaveSettings();
         ShowBanner(_fullScreen
             ? L.T("전체 화면 — 다음 실행에도 이 상태로 시작합니다", "Full screen — the next start opens this way too")
@@ -1729,8 +1911,11 @@ public sealed class MainForm : Form
 
         var area = GridArea();
         var pointer = PointToClient(Cursor.Position);
-        var band = new Rectangle(area.Left, area.Top, area.Width, Scaled(90));
-        bool show = band.Contains(pointer) && NativeMethods.GetForegroundWindow() == Handle;
+        int bw = Math.Max(Scaled(320), area.Width / 3);
+        var band = new Rectangle(area.Left + (area.Width - bw) / 2, area.Top, bw, Scaled(64));
+        var fg = NativeMethods.GetForegroundWindow();
+        bool active = fg == Handle || (fg != IntPtr.Zero && NativeMethods.GetAncestor(fg, NativeMethods.GA_ROOT) == Handle);
+        bool show = band.Contains(pointer) && active;
         if (show)
         {
             _closeZoom.Location = new Point(area.Left + (area.Width - _closeZoom.Width) / 2, area.Top + Scaled(16));
@@ -1775,19 +1960,37 @@ public sealed class MainForm : Form
 
         _menuHeader = new ToolStripLabel { ForeColor = LabelDimColor, Margin = new Padding(4, 4, 4, 2) };
         _menu.Items.Add(_menuHeader);
-        _settingsItem = new ToolStripMenuItem(L.T("셀 설정…", "Cell settings…"), null, (_, _) => EditCell(_menuCell));
+        _settingsItem = new ToolStripMenuItem(L.T("셀 설정…", "Cell settings…"), null, (_, _) => EditCell(_menuCell))
+        {
+            ShortcutKeyDisplayString = "F2",
+        };
         _menu.Items.Add(_settingsItem);
         _reloadItem = new ToolStripMenuItem(L.T("새로 고침", "Reload"), null, (_, _) => CellAt(_menuCell)?.Reload())
         {
-            ShortcutKeyDisplayString = "Ctrl+R",
+            ShortcutKeyDisplayString = "F5",
         };
         _menu.Items.Add(_reloadItem);
+        _reloadAllItem = new ToolStripMenuItem(L.T("모든 셀 새로 고침", "Reload all cells"), null, (_, _) => _ = ReloadAllCellsAsync())
+        {
+            ShortcutKeyDisplayString = "Ctrl+Shift+R",
+        };
+        _menu.Items.Add(_reloadAllItem);
         _resetZoomItem = new ToolStripMenuItem(L.T("배율 원래대로", "Reset zoom"), null, (_, _) => CellAt(_menuCell)?.ResetZoom());
         _menu.Items.Add(_resetZoomItem);
         _liveItem = new ToolStripMenuItem(L.T("격자에서도 실시간 표시", "Live in grid"), null, (_, _) => ToggleLiveInGrid(_menuCell));
         _menu.Items.Add(_liveItem);
         _adoptUrlItem = new ToolStripMenuItem(L.T("현재 주소를 이 칸의 주소로", "Use current page as this cell's address"), null, (_, _) => AdoptCurrentUrl(_menuCell));
         _menu.Items.Add(_adoptUrlItem);
+        _copyItem = new ToolStripMenuItem(L.T("셀 설정 복사", "Copy cell settings"), null, (_, _) => CopyCell(_menuCell))
+        {
+            ShortcutKeyDisplayString = "Ctrl+C",
+        };
+        _menu.Items.Add(_copyItem);
+        _pasteItem = new ToolStripMenuItem(L.T("셀 설정 붙여넣기", "Paste cell settings"), null, (_, _) => PasteCell(_menuCell))
+        {
+            ShortcutKeyDisplayString = "Ctrl+V",
+        };
+        _menu.Items.Add(_pasteItem);
         _restartItem = new ToolStripMenuItem(L.T("셀 다시 시작", "Restart cell"), null, (_, _) => RestartCell(_menuCell));
         _menu.Items.Add(_restartItem);
         _menu.Items.Add(new ToolStripSeparator());
@@ -1899,10 +2102,12 @@ public sealed class MainForm : Form
     {
         var item = new ToolStripMenuItem(L.T("설정 및 정보", "Settings & info")) { ForeColor = LabelTextColor };
         StyleDropDown(item);
+        item.DropDownItems.Add(new ToolStripMenuItem(L.T("환경 설정…", "Wall settings…"), null, (_, _) => ShowWallSettings()) { ForeColor = LabelTextColor });
         _labelsItem = new ToolStripMenuItem(L.T("셀 이름표 표시", "Show cell labels"), null, (_, _) => ToggleCellLabels()) { ForeColor = LabelTextColor };
         item.DropDownItems.Add(_labelsItem);
         item.DropDownItems.Add(BuildLanguageMenu());
         item.DropDownItems.Add(BuildShortcutMenu());
+        item.DropDownItems.Add(new ToolStripSeparator());
         item.DropDownItems.Add(new ToolStripMenuItem(
             L.T($"버전 및 업데이트…  (v{AppVersion.Display})", $"Version and updates…  (v{AppVersion.Display})"),
             null,
@@ -1930,13 +2135,17 @@ public sealed class MainForm : Form
                  {
                      (L.T("클릭 · Enter", "Click · Enter"), L.T("크게 보고 바로 입력", "Zoom in and start typing")),
                      ("Esc", L.T("격자로 돌아가기 · 메뉴 닫기", "Back to grid · close menu")),
-                     (L.T("방향키", "Arrow keys"), L.T("셀 고르기", "Select a cell")),
+                     ("F2", L.T("선택한 셀 설정", "Edit selected cell")),
+                     ("F5 / Ctrl+R", L.T("선택한 셀 새로 고침", "Reload selected cell")),
+                     ("Ctrl+Shift+R", L.T("모든 셀 새로 고침", "Reload all cells")),
+                     ("Ctrl+C / V", L.T("셀 설정 복사 / 붙여넣기", "Copy / paste cell settings")),
+                     ("Delete", L.T("선택한 셀 비우기", "Clear selected cell")),
+                     (L.T("방향키 · Tab", "Arrows · Tab"), L.T("셀 고르기", "Select a cell")),
                      (L.T("Shift+클릭 · Shift+방향키", "Shift+click · Shift+arrows"), L.T("여러 칸 고르기 (셀 합치기)", "Select several cells (to merge)")),
                      (L.T("칸 사이 틈 끌기", "Drag a gap"), L.T("열 너비 · 행 높이 조정 (두 번 클릭: 같게)", "Resize columns · rows (double-click: equal)")),
                      ("Ctrl+1~9", L.T("세트 바꾸기", "Switch set")),
-                     ("Ctrl+R", L.T("선택한 셀 새로 고침", "Reload selected cell")),
                      ("F11", L.T("전체 화면", "Full screen")),
-                     (L.T("우클릭", "Right-click"), L.T("이 메뉴", "This menu")),
+                     (L.T("우클릭 · Shift+F10", "Right-click · Shift+F10"), L.T("이 메뉴", "This menu")),
                  })
         {
             item.DropDownItems.Add(new ToolStripMenuItem(what) { ShortcutKeyDisplayString = key, ForeColor = LabelTextColor });
@@ -2064,11 +2273,15 @@ public sealed class MainForm : Form
         var host = CellAt(index);
         bool isConfigured = host?.Config.IsConfigured == true;
         bool isBrowser = host?.Config.Kind == CellKind.Browser;
+        int browserCount = _preset.Cells.Where((c, i) => c.Kind == CellKind.Browser && !_preset.IsCovered(i)).Count();
 
         _settingsItem.Text = isConfigured
             ? L.T("셀 설정…", "Cell settings…")
             : L.T("이 칸에 화면 추가…", "Add content…");
         _reloadItem.Available = isBrowser;
+        _reloadAllItem.Available = browserCount >= 2;
+        _copyItem.Available = isConfigured;
+        _pasteItem.Available = _copiedCell is not null;
         _restartItem.Available = isConfigured;
         _clearItem.Available = isConfigured;
 
@@ -2134,6 +2347,87 @@ public sealed class MainForm : Form
         ShowBanner(L.T($"셀 {index + 1}의 주소를 현재 화면으로 바꿨습니다", $"Cell {index + 1} now uses the current page as its address"));
     }
 
+    private void CopyCell(int index)
+    {
+        if (_preset is null || index < 0 || index >= _preset.Cells.Count) return;
+        var cell = _preset.Cells[index];
+        if (!cell.IsConfigured) return;
+        _copiedCell = cell.Clone();
+        ShowBanner(L.T($"셀 {index + 1} 설정을 복사했습니다", $"Copied cell {index + 1} settings"));
+    }
+
+    private async void PasteCell(int index)
+    {
+        if (_preset is null || _copiedCell is null || index < 0 || index >= _cells.Count) return;
+        if (_preset.Cells[index].IsConfigured && ShowMessage(
+                L.T($"셀 {index + 1}의 기존 설정을 덮어쓸까요?", $"Replace the current settings of cell {index + 1}?"),
+                L.T("셀 설정 붙여넣기", "Paste cell settings"),
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        var copy = _copiedCell.Clone();
+        _preset.Cells[index] = copy;
+        _store.SaveSet(_preset);
+        PublishHitTestMap();
+        UpdateTitle();
+        InvalidateCellFrame(index);
+
+        try
+        {
+            var applying = _cells[index].UpdateConfigAsync(copy);
+            ApplyPresentation();
+            await applying.ConfigureAwait(true);
+            ShowBanner(L.T($"셀 {index + 1}에 설정을 붙여넣었습니다", $"Pasted settings into cell {index + 1}"));
+        }
+        catch { }
+    }
+
+    private async Task ReloadAllCellsAsync()
+    {
+        if (_preset is null) return;
+        var preset = _preset;
+        ShowBanner(L.T("모든 브라우저 셀을 순서대로 새로 고침합니다", "Reloading all browser cells…"));
+        for (int i = 0; i < _cells.Count; i++)
+        {
+            if (_closing || !ReferenceEquals(_preset, preset)) return;
+            if (i >= preset.Cells.Count || preset.Cells[i].Kind != CellKind.Browser || preset.IsCovered(i)) continue;
+            try { _cells[i].Reload(); } catch { }
+            try { await Task.Delay(250, _applyCts?.Token ?? CancellationToken.None).ConfigureAwait(true); }
+            catch (OperationCanceledException) { return; }
+        }
+    }
+
+    private void ShowWallSettings()
+    {
+        bool changed, restartNeeded;
+        using (var dialog = new WallSettingsForm(S))
+        {
+            if (RunModal(() => dialog.ShowDialog(this)) != DialogResult.OK) return;
+            changed = dialog.Changed;
+            restartNeeded = dialog.RestartNeeded;
+        }
+
+        if (!changed) return;
+        _store.SaveSettings();
+
+        CellHost.BrowserArguments = S.BrowserArguments();
+        CellHost.TrimBrowserMemory = S.BrowserMemorySaver;
+        CellHost.StillRefreshMinutes = S.StillRefreshMinutes;
+        foreach (var cell in _cells) cell.SyncStillTimer();
+
+        if (_fullScreen) TopMost = S.TopMostInFullScreen;
+        Relayout();
+        Invalidate();
+
+        ShowBanner(restartNeeded
+            ? L.T("환경 설정 저장됨 · 일부 브라우저 옵션은 다시 시작 후 적용됩니다",
+                  "Settings saved · browser options take effect after a restart")
+            : L.T("환경 설정을 적용했습니다", "Wall settings applied"));
+    }
+
     private async void EditCell(int index)
     {
         if (index < 0 || index >= _cells.Count) return;
@@ -2185,6 +2479,14 @@ public sealed class MainForm : Form
     private async void ClearCell(int index)
     {
         if (index < 0 || index >= _cells.Count) return;
+        if (_preset.Cells[index].IsConfigured && ShowMessage(
+                L.T($"셀 {index + 1}의 설정을 비울까요?", $"Clear cell {index + 1}?"),
+                L.T("셀 비우기", "Clear cell"),
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning) != DialogResult.Yes)
+        {
+            return;
+        }
         var empty = new CellConfig();
         _preset.Cells[index] = empty;
         _store.SaveSet(_preset);
@@ -2331,9 +2633,10 @@ public sealed class MainForm : Form
     {
         string mode = _interactive ? L.T("입력", "input") : _zoomed >= 0 ? L.T("확대", "zoom") : L.T("격자", "grid");
         string cell = _zoomed >= 0 && _zoomed < _cells.Count ? $" · {_cells[_zoomed].HeaderText}" : string.Empty;
+        string profile = AppPaths.HasProfile ? $" ({AppPaths.ProfileName})" : string.Empty;
         // Version stays in the title: a wall is usually read over somebody's shoulder, and
         // this is the one place it shows without opening a dialog.
-        Text = $"Grid Display {AppVersion.Display} — {_preset?.Name} [{mode}]{cell}";
+        Text = $"Grid Display {AppVersion.Display}{profile} — {_preset?.Name} [{mode}]{cell}";
     }
 
 
@@ -2366,6 +2669,7 @@ public sealed class MainForm : Form
     {
         _closing = true;
         PublishHitTestMap();
+        CaptureWindowPlacement();
         _store.SaveSet(_preset);
         _store.SaveSettings();
         _maintenanceTimer.Stop();

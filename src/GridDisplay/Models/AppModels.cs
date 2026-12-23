@@ -499,6 +499,16 @@ public sealed class CellMerge
     public CellMerge Clone() => (CellMerge)MemberwiseClone();
 }
 
+/// <summary>Saved desktop bounds and maximized state for the main window.</summary>
+public sealed class WindowPlacement
+{
+    public int X { get; set; }
+    public int Y { get; set; }
+    public int Width { get; set; }
+    public int Height { get; set; }
+    public bool Maximized { get; set; }
+}
+
 /// <summary>
 /// App-wide preferences, kept in settings.json. Sets are NOT in here: each one lives in its own
 /// file so that two copies of the app showing different sets never write over each other. See
@@ -520,6 +530,9 @@ public class AppState
     /// a wall that runs several passes --set to each one instead.
     /// </summary>
     public string LastSetId { get; set; } = string.Empty;
+
+    /// <summary>Last main window position, size and maximized state.</summary>
+    public WindowPlacement? Window { get; set; }
 
     /// <summary>
     /// UI language: "ko", "en", or empty to follow Windows. Read once at startup by

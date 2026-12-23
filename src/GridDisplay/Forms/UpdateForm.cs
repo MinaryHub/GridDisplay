@@ -133,12 +133,17 @@ public sealed class UpdateForm : Form
     {
         feedBox.Controls.Add(Caption(L.T("주소", "Address"), S(16), S(27)));
         _feedUrl.Bounds = new Rectangle(S(110), S(24), S(390), S(23));
-        _feedUrl.PlaceholderText = "https://example/griddisplay/GridDisplay.appinstaller";
+        _feedUrl.PlaceholderText = AppVersion.IsPackaged
+            ? "https://example/griddisplay/GridDisplay.appinstaller"
+            : UpdateService.DefaultFeedUrl;
         feedBox.Controls.Add(_feedUrl);
         feedBox.Controls.Add(new Label
         {
-            Text = L.T(".appinstaller 파일 또는 {\"version\":\"1.2.3\",\"url\":\"…\"} 형식의 update.json 주소",
-                       ".appinstaller, or update.json as {\"version\":\"1.2.3\",\"url\":\"…\"}"),
+            Text = AppVersion.IsPackaged
+                ? L.T("비우면 설치 원본 사용 · .appinstaller 또는 update.json 주소",
+                      "Blank = install source · .appinstaller or update.json address")
+                : L.T("비우면 GitHub 공식 릴리스 자동 사용 · 사내 배포 시 update.json 주소 입력",
+                      "Blank = official GitHub Releases · or enter a custom update.json address"),
             Bounds = new Rectangle(S(110), S(50), S(390), S(18)),
             ForeColor = Color.FromArgb(90, 90, 100),
         });
@@ -304,7 +309,16 @@ public sealed class UpdateForm : Form
             UpdateStatus.Failed => Color.FromArgb(180, 40, 40),
             _ => ForeColor,
         };
-        _status.Text = result.Message;
+        _status.AutoEllipsis = true;
+        _status.Text = result.Status == UpdateStatus.Available && !string.IsNullOrWhiteSpace(result.Notes)
+            ? result.Message + Environment.NewLine + TruncateNotes(result.Notes!)
+            : result.Message;
+    }
+
+    private static string TruncateNotes(string notes)
+    {
+        var single = notes.Replace("\r", " ").Replace("\n", " ").Trim();
+        return single.Length <= 140 ? single : single[..139] + "…";
     }
 
     /// <summary>

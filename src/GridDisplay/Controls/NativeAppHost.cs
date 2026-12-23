@@ -21,6 +21,7 @@ public sealed class NativeAppHost : Panel
     private IntPtr _originalExStyle;
     private bool _adoptedExisting;
     private bool _released;
+    private string _lastTitle = string.Empty;
 
     public NativeAppHost()
     {
@@ -34,6 +35,9 @@ public sealed class NativeAppHost : Panel
 
     /// <summary>Raised when the hosted window disappears (app closed or crashed).</summary>
     public event Action<NativeAppHost>? ChildLost;
+
+    /// <summary>Raised when the hosted window's title text changes.</summary>
+    public event Action<string>? TitleChanged;
 
     public IntPtr ChildHandle => _child;
 
@@ -200,8 +204,17 @@ public sealed class NativeAppHost : Panel
             return;
         }
 
+        if (!Visible) return;
+
         // Some apps re-assert their own geometry after startup; nudge them back into the cell.
         Fit();
+
+        var title = NativeMethods.GetWindowTitle(_child);
+        if (!string.Equals(title, _lastTitle, StringComparison.Ordinal))
+        {
+            _lastTitle = title;
+            TitleChanged?.Invoke(title);
+        }
     }
 
     protected override void OnSizeChanged(EventArgs e)

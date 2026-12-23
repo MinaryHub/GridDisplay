@@ -35,8 +35,8 @@ change it from the cell menu under **언어 / Language**.
   `.appinstaller` once, and the app fetches new versions by itself from then on.
 - **Installer (.exe)** — run `GridDisplay-Setup-x.y.z.exe` from
   [Releases](https://github.com/MinaryHub/GridDisplay/releases). No administrator rights are
-  needed, and later versions are downloaded and swapped in by the app itself. This route is for
-  environments where MSIX is hard to use.
+  needed, and later versions are checked automatically from GitHub Releases and swapped in by the
+  app itself. This route is for environments where MSIX is hard to use.
 
 The installer puts the app in `%LOCALAPPDATA%\Programs\GridDisplay`. It avoids `Program Files`
 because of automatic updates: on this route the app updates by overwriting its own install folder,
@@ -63,15 +63,21 @@ dotnet publish src\GridDisplay\GridDisplay.csproj -c Release -r win-x64 --self-c
 
 | Action | Result |
 | --- | --- |
-| Click a cell | Zoom it to the full monitor and switch straight to input mode |
+| Click a cell / `Enter` | Zoom it to the full monitor and switch straight to input mode |
 | Click an empty cell | Open that cell's settings |
-| Right-click a cell | Cell menu (Cell settings… · Refresh · Live in grid · Switch set · Grid size · Manage sets… · Shortcuts · Version and updates… · Exit) |
+| Right-click / `Shift+F10` | Cell menu (Settings · Reload · Copy/Paste · Edit grid · Switch set · Settings & info · Exit) |
 | Click outside the menu / `Esc` | Close the right-click menu |
-| ✕ at the top edge of the screen | Leave the zoom and return to the grid (appears when the mouse nears the top) |
+| ✕ at the top centre of the screen | Leave the zoom and return to the grid (appears when the mouse nears the top) |
 | `Esc` | Leave input mode and the zoom together, back to the grid |
-| Arrow keys / `Enter` | Move the cell selection / zoom |
+| Arrows / `Tab` / `Home`·`End` | Move the cell selection |
+| `Shift+click` / `Shift+arrows` | Select several cells (to merge) |
+| Drag a gap between cells | Resize columns · rows (double-click: reset to equal) |
+| `F2` / `Alt+Enter` | Open settings for the selected cell |
+| `F5` / `Ctrl+R` | Reload the selected cell |
+| `Ctrl+Shift+R` | Reload all browser cells |
+| `Ctrl+C` / `Ctrl+V` | Copy / paste cell settings |
+| `Delete` | Clear the selected cell (with confirmation) |
 | `Ctrl+1`–`Ctrl+9` | Switch to a saved set (same as right-click › Switch set) |
-| `Ctrl+R` | Refresh the selected cell |
 | `F11` | Toggle full screen for the window |
 
 In input mode every key except `Esc` goes to the running app. `Esc` is reserved for returning to
@@ -82,10 +88,11 @@ refreshed every 5 minutes). A zoomed cell is live, and while it is, every other 
 cell that must keep moving in the grid too, turn on right-click › *Live in grid*.
 
 On first launch the app opens as a normal window with a title bar. Switch with `F11` or
-right-click › *Full screen (F11)*; the choice carries over to the next launch. Full screen has no
-title bar, so quit with right-click › **Exit**.
+right-click › *Full screen (F11)*; the choice and window bounds carry over to the next launch. Full
+screen has no title bar, so quit with right-click › **Exit**.
 
-Right-click › *Show cell labels* toggles the strip under each cell with its number and title.
+Right-click › *Settings & info › Show cell labels* toggles the strip under each cell with its
+number, title and status badges.
 
 ## Running several copies (multiple monitors)
 
@@ -93,14 +100,14 @@ You can run several copies at once, one per monitor. When you do, **always give 
 with `--profile`.**
 
 ```powershell
-GridDisplay.exe --profile left
-GridDisplay.exe --profile center
-GridDisplay.exe --profile right
+GridDisplay.exe --profile left --set "Wall 1"
+GridDisplay.exe --profile center --set "Wall 2"
+GridDisplay.exe --profile right --set "Wall 3"
 ```
 
 Without names, all three share one settings file, and changing a cell in one overwrites the
-arrangement of the others. With names, settings, browser sign-ins and update files are each kept
-separately.
+arrangement of the others. With names, settings, browser sign-ins, update files and logs are each
+kept separately, and both self-updates and Windows startup preserve `--profile` and `--set`.
 
 If you installed with the installer, only one copy can update at a time. When several copies are
 running from the same folder the update is blocked with a notice, so close the others first.
@@ -109,11 +116,11 @@ running from the same folder the update is blocked with a notice, so close the o
 
 The app is meant to stay up for days or weeks, and includes the following for that.
 
-**Automatic refresh of browser cells** — every cell is reloaded every 24 hours by default. A web
+**Automatic refresh of browser cells** — every cell is reloaded every **6 hours** by default. A web
 page left open for a long time keeps holding on to more memory by itself, and a reload is the only
 way to reclaim it without restarting the program. The address is already remembered, so the screen
-comes back as it was; a cell that is zoomed or in input mode is skipped. Adjust it with
-`CellRecycleHours` in `state.json`; `0` turns it off.
+comes back as it was; a cell that is zoomed or in input mode is skipped. Adjust it right inside
+**Right-click › Settings & info › Wall settings…** (`0` turns it off).
 
 **Log files** — two files are kept so you can see what grew when something goes wrong.
 
@@ -125,16 +132,19 @@ comes back as it was; a cell that is zoomed or in input mode is skipped. Adjust 
 Both live in `%LOCALAPPDATA%\GridDisplay` (under the profile folder when using a profile), and are
 rotated once when they pass 512KB.
 
-**Short on memory?** Set `SuspendHiddenCells` to `true` in `state.json`. Cells that are not on
-screen then release their memory, at the cost of a short delay when you switch to them.
+**Short on memory?** Turn on *Save memory on hidden cells* inside **Wall settings…**. Cells that
+are not on screen then release their memory, at the cost of a short delay when you switch to them.
 
 ## Settings files
 
-- Sets and cell layout: `%APPDATA%\GridDisplay\state.json`
+- App preferences: `%APPDATA%\GridDisplay\settings.json`
+- Sets: `%APPDATA%\GridDisplay\sets\*.json` (one file per set; import/export from *Manage sets…*)
 - Browser profiles: `%LOCALAPPDATA%\GridDisplay\WebView2`
 - Update staging files and logs: `%LOCALAPPDATA%\GridDisplay\Updates`
 
-Running with `--profile name` moves each of these under `profiles\name`.
+Running with `--profile name` moves each of these under `profiles\name`. All preferences can be
+edited directly in **Right-click › Settings & info › Wall settings…**, which also opens the data
+and log folders.
 
 As you browse within a cell, its address is updated and saved automatically, so the same screen
 comes back on the next launch without any explicit save.
