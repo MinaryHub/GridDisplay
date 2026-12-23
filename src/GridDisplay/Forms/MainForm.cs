@@ -348,6 +348,7 @@ public sealed class MainForm : Form
         host.StateChanged += OnCellStateChanged;
         host.TitleChanged += OnCellTitleChanged;
         host.UserZoomed += OnCellUserZoom;
+        host.ViewRecorded += OnCellViewRecorded;
         Controls.Add(host);
         return host;
     }
@@ -429,6 +430,18 @@ public sealed class MainForm : Form
     {
         if (cell.Index == _zoomed) UpdateTitle();
         else InvalidateCellFrame(cell.Index);
+    }
+
+    private void OnCellViewRecorded(CellHost cell, int steps)
+    {
+        int n = cell.Index + 1;
+        ShowBanner(steps > 0
+            ? L.T($"셀 {n} 화면 모양 {steps}단계를 기억했습니다 · 새로 고침·재시작 때 다시 맞춥니다",
+                  $"Cell {n}: remembered {steps} layout step{(steps == 1 ? "" : "s")} · reapplied after every reload and restart")
+            : cell.ViewStepCount > 0
+                ? L.T($"셀 {n} 새로 누른 버튼이 없어 이전에 기억한 화면 모양을 그대로 씁니다",
+                      $"Cell {n}: nothing new was clicked; the layout remembered before still applies")
+                : L.T($"셀 {n} 기억할 버튼 클릭이 없었습니다", $"Cell {n}: no layout clicks to remember"));
     }
 
     private void OnCellUserZoom(CellHost cell)
@@ -920,6 +933,7 @@ public sealed class MainForm : Form
         if (c.Kind != CellKind.Browser) yield break;
         if (cell.HasFault) yield return (L.T("재시도", "Retry"), BadgeWarnBrush);
         if (c.LiveInGrid) yield return (L.T("실시간", "Live"), BadgeLiveBrush);
+        if (c.ViewSteps is { Count: > 0 }) yield return (L.T("화면 기억", "Layout"), BadgeDimBrush);
         if (cell.HasUserZoom) yield return (L.T($"배율 {c.ZoomScale * 100:0}%", $"Zoom {c.ZoomScale * 100:0}%"), BadgeZoomBrush);
         if (c.RefreshMinutes > 0) yield return (L.T($"{c.RefreshMinutes}분", $"{c.RefreshMinutes} min"), BadgeDimBrush);
         if (c.PreventLogout) yield return (L.T("로그아웃 방지", "Prevent sign-out"), BadgeOnBrush);
@@ -1848,6 +1862,8 @@ public sealed class MainForm : Form
     private ToolStripLabel _menuHeader = null!;
     private ToolStripMenuItem _labelsItem = null!;
     private ToolStripMenuItem _liveItem = null!;
+    private ToolStripMenuItem _rememberViewItem = null!;
+    private ToolStripMenuItem _forgetViewItem = null!;
 
     /// <summary>
     /// The mouse's way out of a zoomed cell, as a browser's fullscreen shows one: a round ✕ at the
@@ -1979,6 +1995,10 @@ public sealed class MainForm : Form
         _menu.Items.Add(_resetZoomItem);
         _liveItem = new ToolStripMenuItem(L.T("격자에서도 실시간 표시", "Live in grid"), null, (_, _) => ToggleLiveInGrid(_menuCell));
         _menu.Items.Add(_liveItem);
+        _rememberViewItem = new ToolStripMenuItem(L.T("화면 모양 기억하기…", "Remember page layout…"), null, (_, _) => RememberPageLayout(_menuCell));
+        _menu.Items.Add(_rememberViewItem);
+        _forgetViewItem = new ToolStripMenuItem(L.T("화면 모양 기억 지우기", "Forget page layout"), null, (_, _) => ForgetPageLayout(_menuCell));
+        _menu.Items.Add(_forgetViewItem);
         _adoptUrlItem = new ToolStripMenuItem(L.T("현재 주소를 이 칸의 주소로", "Use current page as this cell's address"), null, (_, _) => AdoptCurrentUrl(_menuCell));
         _menu.Items.Add(_adoptUrlItem);
         _copyItem = new ToolStripMenuItem(L.T("셀 설정 복사", "Copy cell settings"), null, (_, _) => CopyCell(_menuCell))
@@ -2302,6 +2322,11 @@ public sealed class MainForm : Form
         _fullScreenItem.Checked = _fullScreen;
         _liveItem.Available = isBrowser;
         _liveItem.Checked = host?.Config.LiveInGrid == true;
+        _rememberViewItem.Available = isBrowser;
+        int viewSteps = isBrowser ? host!.ViewStepCount : 0;
+        _forgetViewItem.Available = viewSteps > 0;
+        if (viewSteps > 0)
+            _forgetViewItem.Text = L.T($"화면 모양 기억 지우기  ({viewSteps}단계)", $"Forget page layout  ({viewSteps} step{(viewSteps == 1 ? "" : "s")})");
 
         string name = host is null ? string.Empty : isConfigured ? host.HeaderText : L.T("비어 있음", "Empty");
         if (name.Length > 40) name = name[..40] + "…";
@@ -2454,6 +2479,41 @@ public sealed class MainForm : Form
             await applying.ConfigureAwait(true);
         }
         catch { }
+    }
+
+    /// <summary>
+    /// Show the cell its layout: zoom it into input mode, reload it to the shape it loads in, and
+    /// record the user's clicks on the page's own view toggles until Esc (see CellHost.ViewMemory).
+    /// </summary>
+    private void RememberPageLayout(int index)
+    {
+        var cell = CellAt(index);
+        if (cell is null || cell.Config.Kind != CellKind.Browser) return;
+        var answer = ShowMessage(
+            L.T("이 셀을 크게 열고, 페이지를 처음 열릴 때의 모양으로 다시 불러옵니다.\n\n" +
+                "사이트의 '전체 보기', '메뉴 숨기기' 같은 버튼을 평소처럼 누른 다음 Esc를 누르세요.\n" +
+                "누른 버튼을 기억해 두었다가 새로 고침하거나 다시 켤 때마다 같은 모양으로 맞춥니다.\n\n" +
+                "다른 페이지로 가는 링크와 입력 칸은 기억하지 않습니다. 이미 그 모양이면 다시 누르지 않습니다.",
+                "The cell opens full size and the page reloads in the shape it first loads in.\n\n" +
+                "Click the site's own buttons such as \"full view\" or \"hide menu\" as you normally would, then press Esc.\n" +
+                "Those clicks are remembered and replayed after every reload and restart.\n\n" +
+                "Links to other pages and input fields are not recorded. A step already in place is not clicked again."),
+            L.T("화면 모양 기억하기", "Remember page layout"),
+            MessageBoxButtons.OKCancel, MessageBoxIcon.Information);
+        if (answer != DialogResult.OK) return;
+
+        if (_zoomed != index) ActivateCell(index);
+        else if (!_interactive) SetInteractive(true);
+        if (_zoomed != index || !_interactive) return;
+        cell.BeginViewRecording();
+    }
+
+    private void ForgetPageLayout(int index)
+    {
+        var cell = CellAt(index);
+        if (cell is null || cell.ViewStepCount == 0) return;
+        cell.ClearViewSteps();
+        ShowBanner(L.T($"셀 {index + 1} 화면 모양 기억을 지웠습니다", $"Cell {index + 1}: page layout forgotten"));
     }
 
     private void ToggleLiveInGrid(int index)

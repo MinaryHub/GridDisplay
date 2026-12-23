@@ -176,9 +176,41 @@ which drops the synthetic events — never the request — while the user has gi
 the last 30s (`NativeMethods.IdleTime`), so keys cannot land in their typing. The pulse also
 runs in every child frame (`FrameCreated` → `CoreWebView2Frame.ExecuteScriptAsync`), because
 intranet portals often keep the system and its idle timer in an iframe; the request is HEAD,
-retried as GET when the server refuses HEAD. Known limits: the events are `isTrusted: false`, so
-a site that checks that is not fooled; frames nested inside frames are not reached; and a server
-with an absolute session cap (e.g. 8 hours whatever the activity) cannot be held open from here.
+retried as GET when the server refuses HEAD. The synthetic pointer lands on a *different* point
+every pulse — common idle libraries discard a mousemove whose coordinates did not change, so a
+fixed point was honoured once and then ignored. Alongside the script events, `TrustedPointerMove`
+sends a one-pixel move through the DevTools `Input.dispatchMouseEvent`: that one is trusted, and
+it reaches whichever frame is under the point, nested frames included; it sits near the
+bottom-right corner because side menus and headers (left/top) sometimes expand on hover. The
+request's outcome is kept in the page and read back by the next pulse: a 401/419/440, or a
+redirect to a sign-in-looking address, means the session is already gone, and `OnSessionExpired`
+reloads the cell (after two such pulses in a row, at most every 10 minutes, never under a present
+user's hands, and never judged from a page that is itself a sign-in or callback address) so the wall shows
+a sign-in page — or signs straight back in — instead of a stale page that looks live. A sleeping
+page runs no script, so `PulseKeepAlive` wakes (unseen) a cell that was asleep when the option was
+switched on, and `UpdateConfigAsync` follows the switch both ways for a still cell. Known limits:
+a site that checks `isTrusted` on keys is not fooled; and a server with an absolute session cap
+(e.g. 8 hours whatever the activity) cannot be held open from here.
+
+**Page layout memory replays the page's own view toggles** (`Controls/CellHost.ViewMemory.cs`).
+"Full view" and "hide side menu" live in a site's script, usually only for the life of the page,
+so every reload, restart, still refresh and daily recycle used to bring the menus back. The cell
+menu's "Remember page layout…" zooms the cell into input mode, reloads it to its default shape
+(the one a replay starts from) and injects a recorder; the user clicks the toggles, Esc ends it,
+and `CellConfig.ViewSteps` replaces the old list. Each `ViewStep` keeps a class-free selector
+(classes are what a toggle changes), the element's label as a fallback, and the *markers* the
+click changed — state attributes, classes and visibility on the element, what it controls, its
+ancestors, `html`/`body` and layout landmarks (aside/nav/LNB/GNB…), stable at both 0.45s and
+1.35s so animation noise drops out. After every main-document load `ReplayViewAsync` clicks only
+the steps whose change is not already on the page, so a site that restores the state itself is
+never toggled back. Clicks go through DevTools `Runtime.evaluate` with `userGesture: true`, the
+only way a replayed "full view" may enter full screen. Deliberate details: the recorder ignores
+links to other pages, input fields, and clicks on plain content that change nothing; a second
+click that reverses a step cancels it; full screen is credited via `fullscreenchange` to the
+latest click; a replay cut short by suspension finishes when the page wakes
+(`OnPageResumed`); `RefreshStillAsync` waits for the replay so the picture shows the shape the
+user left. Limits: top document only; a step with no visible change is clicked once per load;
+replay is per site (origin), not per page.
 
 **Surviving a restart's login screen is two more per-cell options.** `CellConfig.KeepSignedIn`
 (off by default) has `CellHost.PersistSessionCookiesAsync` rewrite the profile's *session* cookies

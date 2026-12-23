@@ -35,6 +35,8 @@ public sealed class CellSettingsForm : Form
     /// <summary>The address as it was when the dialog opened, to tell an edit from a re-save.</summary>
     private readonly string _originalUrl;
     private double _zoomScale;
+    /// <summary>Recorded view toggles: not on the form, carried so saving it keeps them.</summary>
+    private readonly List<ViewStep> _viewSteps;
     private readonly Label _userZoom = new() { AutoSize = false, ForeColor = SystemColors.GrayText, TextAlign = ContentAlignment.MiddleRight };
     private readonly Button _resetZoom = new() { Text = L.T("원래대로", "Reset") };
 
@@ -63,6 +65,7 @@ public sealed class CellSettingsForm : Form
         Result = config.Clone();
         _originalUrl = config.Url ?? string.Empty;
         _zoomScale = config.ZoomScale;
+        _viewSteps = config.ViewSteps ?? new List<ViewStep>();
 
         Text = L.T($"셀 {cellIndex + 1} 설정", $"Cell {cellIndex + 1} settings");
         StartPosition = FormStartPosition.CenterParent;
@@ -403,6 +406,7 @@ public sealed class CellSettingsForm : Form
             KeepSignedIn = _keepSignedIn.Checked,
             ReturnAfterLogin = _returnAfterLogin.Checked,
             LiveInGrid = _liveInGrid.Checked,
+            ViewSteps = kind == CellKind.Browser ? _viewSteps : new List<ViewStep>(),
             ExecutablePath = _exe.Text.Trim(),
             Arguments = _args.Text.Trim(),
             WorkingDirectory = _workDir.Text.Trim(),
