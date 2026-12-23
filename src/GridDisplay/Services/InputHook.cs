@@ -222,6 +222,15 @@ public sealed class InputHook : IDisposable
 
         int msg = (int)wParam;
 
+        // Bail out immediately for messages we never intercept (wheel, extra buttons, etc.).
+        if (msg is not (NativeMethods.WM_MOUSEMOVE
+            or NativeMethods.WM_LBUTTONDOWN or NativeMethods.WM_LBUTTONUP
+            or NativeMethods.WM_RBUTTONDOWN or NativeMethods.WM_RBUTTONUP
+            or NativeMethods.WM_MBUTTONDOWN or NativeMethods.WM_MBUTTONUP))
+        {
+            return Next(_mouseHook, nCode, wParam, lParam);
+        }
+
         // Bail out on the message type before reading anything: most events are moves, and most
         // moves are thrown away.
         if (msg == NativeMethods.WM_MOUSEMOVE)
@@ -284,14 +293,25 @@ public sealed class InputHook : IDisposable
     /// <summary>
     /// Which cell the pointer is over, or -1.
     ///
-    /// Ordered cheapest-first on purpose. A rectangle comparison rules out every event that
-    /// happens while the user is working somewhere else on the desktop, which is nearly all of
-    /// them, before any call into the window manager.
+    /// Ordered cheapest-first on purpose. Pure rectangle comparisons rule out every event outside
+    /// the grid and over inter-cell gaps before any call into the window manager.
     /// </summary>
     private int HitTest(Point screen)
     {
         var map = _map;
         if (!map.GridBounds.Contains(screen)) return -1;
+
+        var cells = map.Cells;
+        int found = -1;
+        for (int i = 0; i < cells.Length; i++)
+        {
+            if (cells[i].Contains(screen))
+            {
+                found = i;
+                break;
+            }
+        }
+        if (found < 0) return -1;
 
         // Dialogs, context menus and other apps live under a different root — leave them alone.
         // This is what keeps the settings window and the cell menu clickable.
@@ -300,10 +320,7 @@ public sealed class InputHook : IDisposable
         if (window == IntPtr.Zero) return -1;
         if (NativeMethods.GetAncestor(window, NativeMethods.GA_ROOT) != map.FormHandle) return -1;
 
-        var cells = map.Cells;
-        for (int i = 0; i < cells.Length; i++)
-            if (cells[i].Contains(screen)) return i;
-        return -1;
+        return found;
     }
 
     private static IntPtr Next(IntPtr hook, int nCode, IntPtr wParam, IntPtr lParam) =>

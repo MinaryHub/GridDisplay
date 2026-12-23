@@ -53,18 +53,16 @@ public sealed class SetStore : IDisposable
 
     private bool _disposed;
 
-    public static string RootDirectory { get; } = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "GridDisplay");
+    public static string RootDirectory => AppPaths.RoamingRoot;
 
-    public static string SetsDirectory { get; } = Path.Combine(RootDirectory, "sets");
+    public static string SetsDirectory => Path.Combine(RootDirectory, "sets");
 
-    public static string SettingsPath { get; } = Path.Combine(RootDirectory, "settings.json");
+    public static string SettingsPath => Path.Combine(RootDirectory, "settings.json");
 
-    private static string LegacyStatePath { get; } = Path.Combine(RootDirectory, "state.json");
+    private static string LegacyStatePath => Path.Combine(RootDirectory, "state.json");
 
     /// <summary>Shared WebView2 user-data folder. One folder keeps every browser cell in a single browser process.</summary>
-    public static string WebViewDataDirectory { get; } = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GridDisplay", "WebView2");
+    public static string WebViewDataDirectory => Path.Combine(AppPaths.LocalRoot, "WebView2");
 
     public AppState Settings { get; private set; } = new();
 
@@ -373,7 +371,7 @@ public sealed class SetStore : IDisposable
         }
     }
 
-    private static string SafeFileName(string name)
+    internal static string SafeFileName(string name)
     {
         var invalid = Path.GetInvalidFileNameChars();
         var cleaned = new string((name ?? string.Empty).Select(c => invalid.Contains(c) ? '_' : c).ToArray()).Trim();

@@ -28,12 +28,22 @@ internal static class WindowFinder
         return r.Width > 80 && r.Height > 60;
     }
 
-    public static IntPtr FindByTitle(string titleFragment, IntPtr exclude, ISet<IntPtr>? ignore = null)
+    private static List<IntPtr> CandidateWindows(IntPtr exclude, ISet<IntPtr>? ignore)
     {
-        if (string.IsNullOrWhiteSpace(titleFragment)) return IntPtr.Zero;
+        var result = new List<IntPtr>();
         foreach (var h in TopLevelWindows())
         {
             if (h == exclude || ignore?.Contains(h) == true || !IsUsableWindow(h)) continue;
+            result.Add(h);
+        }
+        return result;
+    }
+
+    public static IntPtr FindByTitle(string titleFragment, IntPtr exclude, ISet<IntPtr>? ignore = null)
+    {
+        if (string.IsNullOrWhiteSpace(titleFragment)) return IntPtr.Zero;
+        foreach (var h in CandidateWindows(exclude, ignore))
+        {
             var title = NativeMethods.GetWindowTitle(h);
             if (title.Contains(titleFragment, StringComparison.OrdinalIgnoreCase)) return h;
         }
@@ -43,6 +53,9 @@ internal static class WindowFinder
     public static IntPtr FindByProcessName(string processName, string titleFragment, IntPtr exclude, ISet<IntPtr>? ignore = null)
     {
         if (string.IsNullOrWhiteSpace(processName)) return IntPtr.Zero;
+        var candidates = CandidateWindows(exclude, ignore);
+        if (candidates.Count == 0) return IntPtr.Zero;
+
         var pids = new HashSet<uint>();
         foreach (var p in Process.GetProcessesByName(processName))
         {
@@ -51,9 +64,8 @@ internal static class WindowFinder
         }
         if (pids.Count == 0) return IntPtr.Zero;
 
-        foreach (var h in TopLevelWindows())
+        foreach (var h in candidates)
         {
-            if (h == exclude || ignore?.Contains(h) == true || !IsUsableWindow(h)) continue;
             NativeMethods.GetWindowThreadProcessId(h, out uint pid);
             if (!pids.Contains(pid)) continue;
             if (!string.IsNullOrWhiteSpace(titleFragment) &&

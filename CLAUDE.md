@@ -337,11 +337,18 @@ console, hence the log under `UpdateInstaller.UpdatesRoot`. Details that are del
 
 **Responsiveness choices**, worth preserving:
 
-- Cell content starts staggered (120ms apart) in `LoadPresetAsync`, after the window is already
-  painted and clickable.
+- Cell content starts staggered (60ms apart) in `LoadPresetAsync`, after the window is already
+  painted and clickable; `CellHost.PrewarmEnvironment` creates one shared
+  `CoreWebView2Environment` before views initialize, and still captures decode/downscale off the
+  UI thread into `Format32bppPArgb`.
 - All browser cells share one WebView2 user-data folder, so they share a single browser process;
   `CellConfig.ProfileName` separates sessions without separating processes.
+- Unpackaged installs default to `UpdateService.DefaultFeedUrl` (GitHub Releases `latest.json`)
+  when `UpdateFeedUrl` is blank; `AppPaths` keeps `--profile` and `--set` across self-updates
+  and Windows startup.
 - Zooming resizes cells but never reloads them.
+- `WallSettingsForm` exposes display, startup, refresh and browser memory settings without
+  editing `settings.json` by hand.
 - `AppState.SuspendHiddenCells` (off by default) trades switch latency for memory.
 - `NativeAppHost` re-asserts geometry from a 1s watchdog rather than a tight timer or a hook.
 

@@ -16,8 +16,7 @@ namespace GridDisplay.Services;
 /// </summary>
 public static class HealthMonitor
 {
-    private static string LocalRoot { get; } = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GridDisplay");
+    private static string LocalRoot => AppPaths.LocalRoot;
 
     private const long MaxLogBytes = 512 * 1024;
 
