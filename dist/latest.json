@@ -1,7 +1,7 @@
 {
-  "version": "1.0.21",
-  "url": "https://github.com/MinaryHub/GridDisplay/releases/download/v1.0.21/GridDisplay-1.0.21.zip",
-  "sha256": "C4FE9523E44ACC8BF804614032F0C0EFDD47D91EEFA44D0C55274BD2B665E564",
-  "notes": "성능·안정성·완성도 개선: 공유 WebView2 시동 가속, 환경 설정 창, 프로필 분리(--profile), 자동 업데이트 기본 연결, 세트 가져오기/내보내기, 셀 복사/붙여넣기·전체 새로 고침. / Faster shared WebView2 startup, Wall settings dialog, --profile isolation, default GitHub auto-update feed, set import/export, cell copy/paste and reload-all.",
-  "published": "2026-12-23"
+  "version": "1.0.22",
+  "url": "https://github.com/MinaryHub/GridDisplay/releases/download/v1.0.22/GridDisplay-1.0.22.zip",
+  "sha256": "61622C158FA9254593A7F953AC5244324A56C61C43EA218A222DAD1A732ABEC4",
+  "notes": "로그아웃 방지 강화(세션이 끊기면 감지해 다시 불러오기), 페이지 화면 모양 기억(전체 보기·사이드 메뉴 숨기기 유지), 자동 로그인(한 번 보여 주면 다음부터 알아서 로그인, 비밀번호 암호화 저장, 계정 잠김 방지). / Stronger prevent sign-out (reloads once the session has ended), remembered page layout (full view, hidden side menu), automatic sign-in (shown once, password stored encrypted, lockout-safe).",
+  "published": "2026-12-24"
 }
