@@ -1,3 +1,4 @@
+using System.Text.Json;
 using GridDisplay.Interop;
 using GridDisplay.Models;
 using GridDisplay.Services;
@@ -15,44 +16,75 @@ namespace GridDisplay.Controls;
 /// back to it after a restart" possible at all. It also keeps in-page fullscreen (F11) bounded
 /// by the control, i.e. by the cell.
 /// </summary>
-public sealed class CellHost : Panel
+public sealed partial class CellHost : Panel
 {
     /// <summary>WebView2 rejects factors outside this range.</summary>
     private const double MinZoom = 0.25;
     private const double MaxZoom = 4.0;
 
     /// <summary>
-    /// Half of a keep-alive pulse: synthetic activity events reset a page's own (client-side)
-    /// idle timer. Events go to <c>body</c> so they bubble on to <c>document</c> and
-    /// <c>window</c> — idle detectors listen on all three. Deliberately no mousedown/click: those
-    /// would fire the page's own buttons.
+    /// One keep-alive pulse, run in the page and in each of its frames. Two halves, because a
+    /// session ends in two independent places:
+    ///
+    /// Synthetic activity events reset the page's own (client-side) idle timer. They go to
+    /// <c>body</c> so they bubble on to <c>document</c> and <c>window</c> — idle detectors listen
+    /// on all three. The pointer lands on a slightly different point every pulse: common idle
+    /// libraries drop a mousemove whose coordinates did not change (browsers fire spurious ones),
+    /// and with a fixed point every pulse after the first was being thrown away. Deliberately no
+    /// mousedown/click: those would fire the page's own buttons.
+    ///
+    /// A credentialed no-store request stops the server-side session expiring. HEAD first,
+    /// because it is cheap; a server that refuses HEAD (405, or an error page) never looked at the
+    /// session, so the same address is asked again with a plain GET. Its outcome is kept in the
+    /// page and handed back by the *next* pulse: a 401/419/440, or a redirect to a sign-in
+    /// address, means the session is already gone and no amount of pinging will bring it back.
     /// </summary>
-    private const string ActivityScript = """
-        (function () {
-          var t = document.body || document.documentElement;
-          if (!t) return;
-          t.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 1, clientY: 1 }));
-          t.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'Shift' }));
-          t.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: 'Shift' }));
-        })();
+    private const string KeepAliveScript = """
+        (function (events) {
+          var prev = window.__gdKa || null;
+          window.__gdKa = null;
+          if (events) {
+            var t = document.body || document.documentElement;
+            if (t) {
+              var n = window.__gdKaN = ((window.__gdKaN || 0) + 1) % 1000;
+              var x = 2 + n % 7, y = 2 + (n * 3) % 5;
+              var o = { bubbles: true, cancelable: true, view: window, clientX: x, clientY: y, screenX: x, screenY: y };
+              try {
+                if (window.PointerEvent)
+                  t.dispatchEvent(new PointerEvent('pointermove', Object.assign({ pointerType: 'mouse', isPrimary: true }, o)));
+              } catch (e) { }
+              t.dispatchEvent(new MouseEvent('mousemove', o));
+              t.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'Shift', code: 'ShiftLeft', shiftKey: true }));
+              t.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: 'Shift', code: 'ShiftLeft' }));
+            }
+          }
+          if (/^https?:$/.test(location.protocol)) {
+            var signIn = /log-?[io]n|sign-?[io]n|signon|sso|cas\/|auth|session|expire|timeout/i;
+            // A page that is itself a sign-in or callback address says nothing about the session.
+            var judge = !signIn.test(location.pathname);
+            var note = function (r) {
+              var dead = r.status === 401 || r.status === 419 || r.status === 440;
+              if (!dead && r.redirected) {
+                try {
+                  var u = new URL(r.url);
+                  dead = u.pathname !== location.pathname && signIn.test(u.pathname + u.search);
+                } catch (e) { }
+              }
+              window.__gdKa = { s: r.status, d: judge && dead };
+            };
+            var g = { cache: 'no-store', credentials: 'include' };
+            try {
+              fetch(location.href, { method: 'HEAD', cache: g.cache, credentials: g.credentials })
+                .then(function (r) { return r.ok ? note(r) : fetch(location.href, g).then(note); })
+                .catch(function () { });
+            } catch (e) { }
+          }
+          return prev && prev.d ? 'expired' : '';
+        })
         """;
 
-    /// <summary>
-    /// The other half: a credentialed no-store request stops the server-side session expiring.
-    /// HEAD first, because it is cheap; a server that refuses HEAD (405, or an error page) never
-    /// looked at the session, so the same address is asked again with a plain GET.
-    /// </summary>
-    private const string PingScript = """
-        (function () {
-          if (!/^https?:$/.test(location.protocol)) return;
-          var o = { cache: 'no-store', credentials: 'include' };
-          try {
-            fetch(location.href, { method: 'HEAD', cache: o.cache, credentials: o.credentials })
-              .then(function (r) { if (!r.ok) return fetch(location.href, o); })
-              .catch(function () { });
-          } catch (e) { }
-        })();
-        """;
+    /// <summary>A session found dead is reloaded at most this often, so a broken sign-in cannot loop.</summary>
+    private static readonly TimeSpan ExpiredReloadSpacing = TimeSpan.FromMinutes(10);
 
     /// <summary>
     /// The user counts as present at the keyboard for this long after their last real input.
@@ -63,6 +95,11 @@ public sealed class CellHost : Panel
 
     private readonly Label _placeholder;
     private readonly System.Windows.Forms.Timer _keepAlive = new();
+    private DateTime _lastExpiredReloadUtc = DateTime.MinValue;
+    /// <summary>Pulses in a row that found the session gone; one alone could be a hiccup.</summary>
+    private int _expiredStreak;
+    /// <summary>Alternates the trusted pointer between two neighbouring points.</summary>
+    private int _keepAlivePoint;
     private WebView2? _web;
     private NativeAppHost? _native;
     private CancellationTokenSource? _cts;
@@ -83,6 +120,10 @@ public sealed class CellHost : Panel
     private string _goodUrl = string.Empty;
     /// <summary>Set when the site sent the cell to a login page; cleared once it has gone back.</summary>
     private string? _returnTo;
+    /// <summary>Origin of the sign-in page that armed <see cref="_returnTo"/>.</summary>
+    private string _returnFrom = string.Empty;
+    /// <summary>Where the next deferred reload should go instead of reloading (see FollowSignIn).</summary>
+    private string? _reloadTo;
 
     /// <summary>Converted session cookies are given this long; Chromium caps expiry at 400 days.</summary>
     private static readonly TimeSpan SignedInLifetime = TimeSpan.FromDays(400);
@@ -342,6 +383,7 @@ public sealed class CellHost : Panel
         _netRetryAttempts = 0;
         _refreshTimer.Stop();
         _needsReload = false;
+        _reloadTo = null;
         HasFault = false;
         IsProgramClosed = false;
 
@@ -401,9 +443,18 @@ public sealed class CellHost : Panel
                 || Math.Abs(Config.ZoomFactor - updated.ZoomFactor) > 0.0005
                 || Math.Abs(Config.ZoomScale - updated.ZoomScale) > 0.0005;
 
+            bool wasKeepAlive = Config.PreventLogout;
             Config = updated;
             SyncKeepAlive();
+            SyncScriptDialogs();
             SyncRefreshTimer();
+            // A still cell sleeps unless it keeps a session alive (see Freeze); follow the switch
+            // both ways, or a page stays asleep with keep-alive on, or awake with it off.
+            if (wasKeepAlive != Config.PreventLogout && _frozen)
+            {
+                if (Config.PreventLogout) ResumePage();
+                else Freeze();
+            }
 
             if (Config.KeepSignedIn)
             {
@@ -518,6 +569,9 @@ public sealed class CellHost : Panel
 
     private async Task StartBrowserAsync(CellConfig config, CancellationToken ct)
     {
+        // Known to the sign-in gate before any cell can try: a stop recorded on this cell's copy
+        // must hold back every cell of the account, whichever reaches its sign-in page first.
+        if (config.AutoLogin is { } login) LoginGate.Track(login);
         var view = new WebView2
         {
             Dock = DockStyle.Fill,
@@ -575,6 +629,9 @@ public sealed class CellHost : Panel
         core.Settings.IsStatusBarEnabled = false;
         core.Settings.AreBrowserAcceleratorKeysEnabled = true;
         core.Settings.IsSwipeNavigationEnabled = false;
+        // Off only for a cell that signs in by itself; see SyncScriptDialogs.
+        core.Settings.AreDefaultScriptDialogsEnabled = config.AutoLogin is null;
+        core.ScriptDialogOpening += (_, e) => OnScriptDialog(e);
 
         // Popups stay inside the cell — nothing escapes the grid as a floating window.
         core.NewWindowRequested += (_, e) =>
@@ -624,6 +681,9 @@ public sealed class CellHost : Panel
         {
             _navigating = true;
             _navUserInitiated = e.IsUserInitiated;
+            // A replay belongs to the page it started on.
+            _replayGen++;
+            _navCount++;
         };
         core.NavigationCompleted += (_, e) =>
         {
@@ -665,7 +725,10 @@ public sealed class CellHost : Panel
             }
             _ = CheckLoginAsync(_navUserInitiated);
             _ = PersistSessionCookiesAsync();
+            OnPageLoaded();
         };
+
+        core.WebMessageReceived += (_, e) => OnWebMessage(e);
 
         SyncRefreshTimer();
 
@@ -848,7 +911,85 @@ public sealed class CellHost : Panel
     /// worked in holds back its synthetic keys, and only while the user is actually at the
     /// keyboard; see <see cref="PresentWindow"/>.
     /// </summary>
-    public void SetTakingInput(bool taking) => _takingInput = taking;
+    public void SetTakingInput(bool taking)
+    {
+        _takingInput = taking;
+        // A recording lasts exactly as long as the cell has the user's input.
+        if (taking) return;
+        EndViewRecording();
+        EndLoginRecording();
+    }
+
+    /// <summary>
+    /// A main document finished loading: put back what the page itself forgets — the sign-in
+    /// first, the layout of whatever page that lands on after.
+    /// </summary>
+    private void OnPageLoaded()
+    {
+        LoginOnPageLoaded();
+        ViewOnPageLoaded();
+    }
+
+    /// <summary>A suspended page runs again; finish what its sleep cut short.</summary>
+    private void OnPageResumed()
+    {
+        LoginOnPageResumed();
+        ViewOnPageResumed();
+    }
+
+    /// <summary>
+    /// For a still picture: wait until the page is in its final shape — signed in, back on the page
+    /// it was sent away from, its layout put back — within reason.
+    /// </summary>
+    private async Task WaitForPageWorkAsync()
+    {
+        var until = DateTime.UtcNow + TimeSpan.FromSeconds(90);
+        while (DateTime.UtcNow < until)
+        {
+            var pending = new[] { _autoLoginTask, _replayTask }.OfType<Task>().Where(t => !t.IsCompleted).ToArray();
+            if (pending.Length == 0)
+            {
+                if (!_navigating && !_loginInFlight) return;
+                await Task.Delay(250).ConfigureAwait(true);
+                continue;
+            }
+            await Task.WhenAny(Task.WhenAll(pending), Task.Delay(500)).ConfigureAwait(true);
+        }
+    }
+
+    /// <summary>Messages from the page's recorders. Only listened to while one is recording.</summary>
+    private void OnWebMessage(CoreWebView2WebMessageReceivedEventArgs e)
+    {
+        if (!_recordingView && !_recordingLogin) return;
+        try
+        {
+            using var doc = JsonDocument.Parse(e.WebMessageAsJson);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("gd", out var kind)) return;
+            // The origin comes from the browser's own record of the sender, never from the message.
+            switch (kind.GetString())
+            {
+                case "view-step": OnViewStepMessage(root, e.Source); break;
+                case "login": OnLoginMessage(root, e.Source); break;
+            }
+        }
+        catch { }
+    }
+
+    private static string MessageString(JsonElement o, string name) =>
+        o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? (v.GetString() ?? string.Empty) : string.Empty;
+
+    private static bool MessageBool(JsonElement o, string name) =>
+        o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.True;
+
+    private static List<string> MessageList(JsonElement o, string name)
+    {
+        var list = new List<string>();
+        if (o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Array)
+            foreach (var item in v.EnumerateArray())
+                if (item.ValueKind == JsonValueKind.String && item.GetString() is { Length: > 0 and <= 600 } s) list.Add(s);
+        return list;
+    }
 
     private void SyncKeepAlive()
     {
@@ -867,19 +1008,90 @@ public sealed class CellHost : Panel
 
     private void PulseKeepAlive()
     {
-        if (_web is null || !_webReady || _suspended) return;
-        // The request never collides with typing; the synthetic keys might.
-        bool events = !_takingInput || NativeMethods.IdleTime() >= PresentWindow;
-        var script = events ? ActivityScript + PingScript : PingScript;
+        if (_web is null || !_webReady) return;
+        var web = _web;
+        // A keep-alive cell is never put to sleep on purpose, but one that was asleep when the
+        // option was switched on stays asleep until something wakes it — and a sleeping page
+        // runs no script, so every pulse used to be dropped right here. Wake it, unseen.
+        if (_suspended)
+        {
+            if (!Config.PreventLogout) return;
+            ResumePage();
+        }
 
-        try { _ = _web.CoreWebView2.ExecuteScriptAsync(script); }
-        catch { }
+        // The request never collides with typing; the synthetic input might.
+        bool events = !_takingInput || NativeMethods.IdleTime() >= PresentWindow;
+        var script = KeepAliveScript + (events ? "(true);" : "(false);");
+
+        _ = PulseMainFrameAsync(web, script);
+        if (events) TrustedPointerMove(web);
 
         foreach (var frame in _frames.ToArray())
         {
             try { _ = frame.ExecuteScriptAsync(script); }
             catch { _frames.Remove(frame); }
         }
+    }
+
+    private async Task PulseMainFrameAsync(WebView2 web, string script)
+    {
+        string result;
+        try { result = await web.CoreWebView2.ExecuteScriptAsync(script).ConfigureAwait(true); }
+        catch { return; }
+        if (web != _web) return;
+        if (result != "\"expired\"")
+        {
+            _expiredStreak = 0;
+            return;
+        }
+        if (++_expiredStreak < 2) return;
+        _expiredStreak = 0;
+        OnSessionExpired();
+    }
+
+    /// <summary>
+    /// The last keep-alive request came back as "not signed in". Pinging an expired session only
+    /// keeps a stale page on the wall looking live, so the cell is reloaded instead: the site then
+    /// shows its sign-in page (honest), signs straight back in (single sign-on, or
+    /// <see cref="CellConfig.KeepSignedIn"/>), and <see cref="CellConfig.ReturnAfterLogin"/>
+    /// brings the cell back to where it was.
+    /// </summary>
+    private void OnSessionExpired()
+    {
+        // Somebody at the keyboard in this cell sees it for themselves; a reload under their
+        // hands would be worse than the expiry.
+        if (_takingInput && NativeMethods.IdleTime() < PresentWindow) return;
+        if (DateTime.UtcNow - _lastExpiredReloadUtc < ExpiredReloadSpacing) return;
+        _lastExpiredReloadUtc = DateTime.UtcNow;
+        Services.HealthMonitor.Event($"Cell {Index + 1} session expired (keep-alive request answered as signed out) · reloading · {Describe()}");
+        if (_frozen && !Visible)
+        {
+            // Asleep behind a zoom; Reload would leave it. Reload when it is back in view.
+            _needsReload = true;
+            return;
+        }
+        Reload();
+    }
+
+    /// <summary>
+    /// Move the browser's pointer by a pixel through the DevTools input domain. Unlike the script
+    /// events this one is trusted (<c>isTrusted</c> is true), so it also satisfies idle detectors
+    /// that ignore synthetic events, and it is delivered to whichever frame is under the point —
+    /// nested frames included, which no script call reaches. The point is near the bottom-right
+    /// corner: the left and top are where side menus and headers sit, and some expand on hover.
+    /// </summary>
+    private void TrustedPointerMove(WebView2 web)
+    {
+        try
+        {
+            double scale = DeviceDpi / 96.0 * Math.Max(0.25, web.ZoomFactor);
+            int w = (int)(web.ClientSize.Width / scale), h = (int)(web.ClientSize.Height / scale);
+            if (w < 80 || h < 80) return;
+            _keepAlivePoint ^= 1;
+            var args = $"{{\"type\":\"mouseMoved\",\"x\":{w - 24 - _keepAlivePoint},\"y\":{h - 24 - _keepAlivePoint},\"button\":\"none\"}}";
+            _ = web.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent", args);
+        }
+        catch { }
     }
 
     /// <summary>
@@ -970,6 +1182,7 @@ public sealed class CellHost : Panel
             if (_returnTo is null && !userInitiated && !SameAddress(_goodUrl, url))
             {
                 _returnTo = _goodUrl;
+                _returnFrom = OriginOf(url);
                 Services.HealthMonitor.Event($"Cell {Index + 1} sent to a sign-in page · will return after sign-in");
             }
             return;
@@ -978,6 +1191,8 @@ public sealed class CellHost : Panel
         if (_returnTo is { } target)
         {
             _returnTo = null;
+            // Past the sign-in page, by hand or by itself: cells of the same profile can follow.
+            SignedIn?.Invoke(this, _returnFrom);
             if (!SameAddress(target, url))
             {
                 Services.HealthMonitor.Event($"Cell {Index + 1} signed in · returning to the original page");
@@ -1045,6 +1260,15 @@ public sealed class CellHost : Panel
         return title + url;
     }
 
+    /// <summary>Reload — or go where another cell's sign-in said this one should be (FollowSignIn).</summary>
+    private void ReloadPage(WebView2 web)
+    {
+        var to = _reloadTo;
+        _reloadTo = null;
+        if (to is null) web.CoreWebView2.Reload();
+        else web.CoreWebView2.Navigate(NormalizeUrl(to));
+    }
+
     public void Reload()
     {
         // Asleep behind a zoom: leave it. It is refreshed when it is back in view.
@@ -1079,7 +1303,7 @@ public sealed class CellHost : Panel
             if (_needsReload && _web is not null && _webReady)
             {
                 _needsReload = false;
-                try { _web.CoreWebView2.Reload(); } catch { }
+                try { ReloadPage(_web); } catch { }
             }
             return;
         }
@@ -1172,7 +1396,7 @@ public sealed class CellHost : Panel
             if (reload)
             {
                 _loadWaiter = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                try { web.CoreWebView2.Reload(); }
+                try { ReloadPage(web); }
                 catch
                 {
                     _loadWaiter = null;
@@ -1187,6 +1411,9 @@ public sealed class CellHost : Panel
                 FinishFailedStillCapture(gen, web);
                 return;
             }
+            // The picture should show the page signed in and in the shape it was left in, not the
+            // sign-in form or the shape it loads in.
+            await WaitForPageWorkAsync().ConfigureAwait(true);
             await Task.Delay(settleMs).ConfigureAwait(true);
             if (gen != _stillGen || !_stillWanted || web != _web) return;
             // Hidden while it settled: a hidden page paints nothing, and a blank picture would
@@ -1290,7 +1517,13 @@ public sealed class CellHost : Panel
     {
         if (_web is null) return;
         _web.Visible = true;
-        if (!_suspended) return;
+        ResumePage();
+    }
+
+    /// <summary>Let a suspended page run again without changing whether it is shown.</summary>
+    private void ResumePage()
+    {
+        if (_web is null || !_suspended) return;
         _suspended = false;
         try
         {
@@ -1298,6 +1531,7 @@ public sealed class CellHost : Panel
             ApplyMemoryTarget(suspended: false);
         }
         catch { }
+        OnPageResumed();
     }
 
     /// <summary>Hand keyboard focus to the hosted content so typing reaches the app.</summary>
@@ -1350,6 +1584,7 @@ public sealed class CellHost : Panel
             ApplyMemoryTarget(suspend);
         }
         catch { }
+        if (!suspend) OnPageResumed();
     }
 
     /// <summary>
@@ -1377,6 +1612,9 @@ public sealed class CellHost : Panel
         _frames.Clear();
         _returnTo = null;
         _needsReload = false;
+        _reloadTo = null;
+        ResetViewMemory();
+        ResetLoginState();
         _stillTimer.Stop();
         _stillGen++;
         // _stillWanted is the wall's wish, not the content's state, so it outlives a restart of

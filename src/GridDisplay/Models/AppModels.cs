@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using GridDisplay.Services;
 
 namespace GridDisplay.Models;
@@ -98,6 +99,23 @@ public sealed class CellConfig
     /// </summary>
     public int RefreshMinutes { get; set; }
 
+    /// <summary>
+    /// Clicks on the page's own view toggles — "full view", "hide side menu" and the like —
+    /// recorded once with "Remember page layout" and replayed after every load of a page from the
+    /// same site, so a restart, a reload or a still refresh comes back in the shape the user left
+    /// it. Replaced as a whole, never edited in place: <see cref="Clone"/> is shallow and a copied
+    /// cell shares this list.
+    /// </summary>
+    public List<ViewStep> ViewSteps { get; set; } = new();
+
+    /// <summary>
+    /// A sign-in the user showed this cell once ("Set up automatic sign-in"), replayed whenever
+    /// the site puts its sign-in form in front of the cell — after a restart, an expired session,
+    /// a reload. Null means off. Replaced as a whole, never edited in place (see
+    /// <see cref="ViewSteps"/>).
+    /// </summary>
+    public AutoLogin? AutoLogin { get; set; }
+
     // --- Program ---
     public string ExecutablePath { get; set; } = string.Empty;
     public string Arguments { get; set; } = string.Empty;
@@ -128,6 +146,72 @@ public sealed class CellConfig
     }
 
     public CellConfig Clone() => (CellConfig)MemberwiseClone();
+}
+
+/// <summary>
+/// One recorded click on a page's view toggle. The element is found again by
+/// <see cref="Selector"/>, or by its label when the page has rebuilt its markup since. The
+/// markers say what the click changed — attributes, classes and visibility on the button, the
+/// element it controls, its ancestors and the page's layout landmarks — so a replay can tell a
+/// page that is already in that shape (the site remembered it itself) from one that is not, and
+/// never toggles a view back.
+/// </summary>
+public sealed class ViewStep
+{
+    /// <summary>scheme://host[:port] of the page it was recorded on; replayed only there.</summary>
+    public string Origin { get; set; } = string.Empty;
+    public string Selector { get; set; } = string.Empty;
+    /// <summary>Visible label, aria-label or title of the element: the fallback for finding it.</summary>
+    public string Text { get; set; } = string.Empty;
+    /// <summary>Markers the click added.</summary>
+    public List<string> On { get; set; } = new();
+    /// <summary>Markers the click removed.</summary>
+    public List<string> Off { get; set; } = new();
+    /// <summary>The click put the page into full screen (the Fullscreen API, bounded by the cell).</summary>
+    public bool FullScreen { get; set; }
+}
+
+/// <summary>
+/// How a cell signs in by itself: the fields the user filled on the sign-in form, and how they
+/// sent it. Bound to the <see cref="Origin"/> the form was on, so a password is never typed into a
+/// page from anywhere else.
+/// </summary>
+public sealed class AutoLogin
+{
+    /// <summary>scheme://host[:port] of the sign-in page.</summary>
+    public string Origin { get; set; } = string.Empty;
+    /// <summary>Path of the sign-in page; a form found elsewhere on the site must match the recorded one.</summary>
+    public string Path { get; set; } = string.Empty;
+    /// <summary>The text fields before the password, in order — the ID, and a company code where there is one.</summary>
+    public List<LoginField> Fields { get; set; } = new();
+    public string PasswordSelector { get; set; } = string.Empty;
+    /// <summary>
+    /// The password, encrypted with Windows DPAPI for the current Windows user (base64): only that
+    /// user on this PC can read it, and a copy of the settings file is useless anywhere else.
+    /// </summary>
+    public string Password { get; set; } = string.Empty;
+    /// <summary>Checkboxes that were ticked on the form ("remember me", "save ID").</summary>
+    public List<string> Checks { get; set; } = new();
+    /// <summary>The button the user clicked to sign in; empty when they pressed Enter.</summary>
+    public string Submit { get; set; } = string.Empty;
+    public string SubmitText { get; set; } = string.Empty;
+    /// <summary>
+    /// Automatic sign-in was stopped after repeated failures and waits for the user (retry, or set
+    /// it up again). Kept in the file so a restart does not try the same password again.
+    /// </summary>
+    public bool Stopped { get; set; }
+
+    /// <summary>The ID, for showing: the last text field before the password.</summary>
+    [JsonIgnore]
+    public string UserName => Fields.Count > 0 ? Fields[^1].Value : string.Empty;
+}
+
+public sealed class LoginField
+{
+    public string Selector { get; set; } = string.Empty;
+    /// <summary>name or id of the field: the fallback when the page has changed its markup.</summary>
+    public string Name { get; set; } = string.Empty;
+    public string Value { get; set; } = string.Empty;
 }
 
 /// <summary>A saved grid arrangement — the "set" the user can recall.</summary>
@@ -422,6 +506,16 @@ public sealed class GridPreset
             // 0 is "follow the wall"; a minute is the shortest that is not simply thrashing.
             if (c.RefreshMinutes != 0) c.RefreshMinutes = Math.Clamp(c.RefreshMinutes, 1, 24 * 60);
             c.ZoomScale = double.IsFinite(c.ZoomScale) && c.ZoomScale > 0 ? Math.Clamp(c.ZoomScale, 0.25, 4.0) : 1.0;
+            c.ViewSteps ??= new List<ViewStep>();
+            if (c.AutoLogin is { } login)
+            {
+                login.Fields ??= new List<LoginField>();
+                login.Checks ??= new List<string>();
+                login.Fields.RemoveAll(f => f is null);
+                if (c.Kind != CellKind.Browser || string.IsNullOrWhiteSpace(login.Origin) || string.IsNullOrWhiteSpace(login.Password))
+                    c.AutoLogin = null;
+            }
+            c.ViewSteps.RemoveAll(v => v is null || string.IsNullOrWhiteSpace(v.Selector) && string.IsNullOrWhiteSpace(v.Text));
 
             // "Resume where it wandered to" used to be on for every cell, so a restart showed
             // the last page instead of the configured address. Files written back then cannot be

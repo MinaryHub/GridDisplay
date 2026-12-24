@@ -2,6 +2,7 @@ using GridDisplay.Controls;
 using GridDisplay.Interop;
 using GridDisplay.Models;
 using GridDisplay.Services;
+using Microsoft.Web.WebView2.Core;
 
 namespace GridDisplay.Forms;
 
@@ -348,6 +349,10 @@ public sealed class MainForm : Form
         host.StateChanged += OnCellStateChanged;
         host.TitleChanged += OnCellTitleChanged;
         host.UserZoomed += OnCellUserZoom;
+        host.ViewRecorded += OnCellViewRecorded;
+        host.LoginRecorded += OnCellLoginRecorded;
+        host.SignedIn += OnCellSignedIn;
+        host.ScriptDialogHost = OnCellScriptDialog;
         Controls.Add(host);
         return host;
     }
@@ -429,6 +434,97 @@ public sealed class MainForm : Form
     {
         if (cell.Index == _zoomed) UpdateTitle();
         else InvalidateCellFrame(cell.Index);
+    }
+
+    private void OnCellViewRecorded(CellHost cell, int steps)
+    {
+        int n = cell.Index + 1;
+        ShowBanner(steps > 0
+            ? L.T($"셀 {n} 화면 모양 {steps}단계를 기억했습니다 · 새로 고침·재시작 때 다시 맞춥니다",
+                  $"Cell {n}: remembered {steps} layout step{(steps == 1 ? "" : "s")} · reapplied after every reload and restart")
+            : cell.ViewStepCount > 0
+                ? L.T($"셀 {n} 새로 누른 버튼이 없어 이전에 기억한 화면 모양을 그대로 씁니다",
+                      $"Cell {n}: nothing new was clicked; the layout remembered before still applies")
+                : L.T($"셀 {n} 기억할 버튼 클릭이 없었습니다", $"Cell {n}: no layout clicks to remember"));
+    }
+
+    private void OnCellLoginRecorded(CellHost cell, string? user)
+    {
+        int n = cell.Index + 1;
+        if (user is not null && cell.Config.AutoLogin is { } recorded)
+        {
+            // The same account in other cells: one password, so a changed one is never tried again.
+            foreach (var other in _cells)
+            {
+                if (ReferenceEquals(other, cell) || other.Config.AutoLogin is not { } theirs || ReferenceEquals(theirs, recorded)) continue;
+                if (string.Equals(theirs.Origin, recorded.Origin, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(theirs.UserName, recorded.UserName, StringComparison.OrdinalIgnoreCase))
+                    other.AdoptAutoLogin(recorded);
+            }
+
+            var shown = ShortUser(user);
+            ShowBanner(shown.Length > 0
+                ? L.T($"셀 {n} 자동 로그인을 저장했습니다 ({shown}) · 로그인 화면이 나오면 알아서 로그인합니다",
+                      $"Cell {n}: sign-in saved ({shown}) · it signs in by itself whenever the sign-in page appears")
+                : L.T($"셀 {n} 자동 로그인을 저장했습니다 · 로그인 화면이 나오면 알아서 로그인합니다",
+                      $"Cell {n}: sign-in saved · it signs in by itself whenever the sign-in page appears"));
+            return;
+        }
+        ShowBanner(cell.HasAutoLogin
+            ? L.T($"셀 {n} 새 로그인을 확인하지 못해, 전에 저장한 자동 로그인을 그대로 씁니다",
+                  $"Cell {n}: no new sign-in was confirmed; the one saved before still applies")
+            : L.T($"셀 {n} 로그인을 확인하지 못해 저장하지 않았습니다 · 로그인을 마친 다음 Esc를 누르세요",
+                  $"Cell {n}: no sign-in was confirmed, nothing saved · press Esc after signing in"));
+    }
+
+    /// <summary>
+    /// A cell got past a sign-in page; every cell of the same browser profile shares its cookies,
+    /// so the ones waiting on that site's sign-in page go back to their pages.
+    /// </summary>
+    private void OnCellSignedIn(CellHost cell, string signInOrigin)
+    {
+        if (string.IsNullOrEmpty(signInOrigin)) return;
+        foreach (var other in _cells)
+        {
+            if (ReferenceEquals(other, cell) || other.Config.Kind != CellKind.Browser) continue;
+            if (!string.Equals(other.ProfileKey, cell.ProfileKey, StringComparison.OrdinalIgnoreCase)) continue;
+            other.FollowSignIn(signInOrigin);
+        }
+    }
+
+    private static string ShortUser(string user) => user.Length > 30 ? user[..30] + "…" : user;
+
+    /// <summary>
+    /// A page's alert/confirm/prompt in a cell that signs in by itself, whose default dialogs are
+    /// off so its sign-in can answer them (see CellHost.SyncScriptDialogs). Outside a sign-in they
+    /// are shown here, through the wall's own modal path, as the browser would have shown them.
+    /// </summary>
+    private bool OnCellScriptDialog(CellHost cell, CoreWebView2ScriptDialogOpeningEventArgs e)
+    {
+        // Leaving: let pages unload without asking.
+        if (_closing) return true;
+        string caption = Uri.TryCreate(e.Uri, UriKind.Absolute, out var uri) && uri.Host.Length > 0
+            ? uri.Host
+            : L.T($"셀 {cell.Index + 1}", $"Cell {cell.Index + 1}");
+        switch (e.Kind)
+        {
+            case CoreWebView2ScriptDialogKind.Alert:
+                ShowMessage(e.Message, caption, MessageBoxButtons.OK, MessageBoxIcon.None);
+                return true;
+            case CoreWebView2ScriptDialogKind.Confirm:
+                return ShowMessage(e.Message, caption, MessageBoxButtons.OKCancel, MessageBoxIcon.Question) == DialogResult.OK;
+            case CoreWebView2ScriptDialogKind.Beforeunload:
+                return ShowMessage(
+                    L.T("이 페이지에서 나갈까요? 입력한 내용이 저장되지 않을 수 있습니다.", "Leave this page? Changes you made may not be saved."),
+                    caption, MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) == DialogResult.OK;
+            case CoreWebView2ScriptDialogKind.Prompt:
+                var answer = Prompt(string.IsNullOrWhiteSpace(e.Message) ? caption : e.Message, e.DefaultText ?? string.Empty);
+                if (answer is null) return false;
+                e.ResultText = answer;
+                return true;
+            default:
+                return false;
+        }
     }
 
     private void OnCellUserZoom(CellHost cell)
@@ -920,6 +1016,11 @@ public sealed class MainForm : Form
         if (c.Kind != CellKind.Browser) yield break;
         if (cell.HasFault) yield return (L.T("재시도", "Retry"), BadgeWarnBrush);
         if (c.LiveInGrid) yield return (L.T("실시간", "Live"), BadgeLiveBrush);
+        if (c.ViewSteps is { Count: > 0 }) yield return (L.T("화면 기억", "Layout"), BadgeDimBrush);
+        if (c.AutoLogin is not null)
+            yield return cell.HasLoginFault
+                ? (L.T("자동 로그인 실패", "Sign-in failed"), BadgeWarnBrush)
+                : (L.T("자동 로그인", "Auto sign-in"), BadgeOnBrush);
         if (cell.HasUserZoom) yield return (L.T($"배율 {c.ZoomScale * 100:0}%", $"Zoom {c.ZoomScale * 100:0}%"), BadgeZoomBrush);
         if (c.RefreshMinutes > 0) yield return (L.T($"{c.RefreshMinutes}분", $"{c.RefreshMinutes} min"), BadgeDimBrush);
         if (c.PreventLogout) yield return (L.T("로그아웃 방지", "Prevent sign-out"), BadgeOnBrush);
@@ -1848,6 +1949,11 @@ public sealed class MainForm : Form
     private ToolStripLabel _menuHeader = null!;
     private ToolStripMenuItem _labelsItem = null!;
     private ToolStripMenuItem _liveItem = null!;
+    private ToolStripMenuItem _rememberViewItem = null!;
+    private ToolStripMenuItem _forgetViewItem = null!;
+    private ToolStripMenuItem _autoLoginItem = null!;
+    private ToolStripMenuItem _retryLoginItem = null!;
+    private ToolStripMenuItem _clearLoginItem = null!;
 
     /// <summary>
     /// The mouse's way out of a zoomed cell, as a browser's fullscreen shows one: a round ✕ at the
@@ -1979,6 +2085,16 @@ public sealed class MainForm : Form
         _menu.Items.Add(_resetZoomItem);
         _liveItem = new ToolStripMenuItem(L.T("격자에서도 실시간 표시", "Live in grid"), null, (_, _) => ToggleLiveInGrid(_menuCell));
         _menu.Items.Add(_liveItem);
+        _rememberViewItem = new ToolStripMenuItem(L.T("화면 모양 기억하기…", "Remember page layout…"), null, (_, _) => RememberPageLayout(_menuCell));
+        _menu.Items.Add(_rememberViewItem);
+        _forgetViewItem = new ToolStripMenuItem(L.T("화면 모양 기억 지우기", "Forget page layout"), null, (_, _) => ForgetPageLayout(_menuCell));
+        _menu.Items.Add(_forgetViewItem);
+        _autoLoginItem = new ToolStripMenuItem(L.T("자동 로그인 설정…", "Set up automatic sign-in…"), null, (_, _) => SetUpAutoLogin(_menuCell));
+        _menu.Items.Add(_autoLoginItem);
+        _retryLoginItem = new ToolStripMenuItem(L.T("자동 로그인 다시 시도", "Retry automatic sign-in"), null, (_, _) => CellAt(_menuCell)?.RetryAutoLogin());
+        _menu.Items.Add(_retryLoginItem);
+        _clearLoginItem = new ToolStripMenuItem(L.T("자동 로그인 지우기", "Remove automatic sign-in"), null, (_, _) => RemoveAutoLogin(_menuCell));
+        _menu.Items.Add(_clearLoginItem);
         _adoptUrlItem = new ToolStripMenuItem(L.T("현재 주소를 이 칸의 주소로", "Use current page as this cell's address"), null, (_, _) => AdoptCurrentUrl(_menuCell));
         _menu.Items.Add(_adoptUrlItem);
         _copyItem = new ToolStripMenuItem(L.T("셀 설정 복사", "Copy cell settings"), null, (_, _) => CopyCell(_menuCell))
@@ -2302,6 +2418,22 @@ public sealed class MainForm : Form
         _fullScreenItem.Checked = _fullScreen;
         _liveItem.Available = isBrowser;
         _liveItem.Checked = host?.Config.LiveInGrid == true;
+        _rememberViewItem.Available = isBrowser;
+        int viewSteps = isBrowser ? host!.ViewStepCount : 0;
+        _forgetViewItem.Available = viewSteps > 0;
+        _autoLoginItem.Available = isBrowser;
+        bool hasLogin = isBrowser && host!.HasAutoLogin;
+        _retryLoginItem.Available = hasLogin && host!.HasLoginFault;
+        _clearLoginItem.Available = hasLogin;
+        if (hasLogin)
+        {
+            var user = ShortUser(host!.Config.AutoLogin!.UserName);
+            _clearLoginItem.Text = user.Length > 0
+                ? L.T($"자동 로그인 지우기  ({user})", $"Remove automatic sign-in  ({user})")
+                : L.T("자동 로그인 지우기", "Remove automatic sign-in");
+        }
+        if (viewSteps > 0)
+            _forgetViewItem.Text = L.T($"화면 모양 기억 지우기  ({viewSteps}단계)", $"Forget page layout  ({viewSteps} step{(viewSteps == 1 ? "" : "s")})");
 
         string name = host is null ? string.Empty : isConfigured ? host.HeaderText : L.T("비어 있음", "Empty");
         if (name.Length > 40) name = name[..40] + "…";
@@ -2454,6 +2586,80 @@ public sealed class MainForm : Form
             await applying.ConfigureAwait(true);
         }
         catch { }
+    }
+
+    /// <summary>
+    /// Show the cell its layout: zoom it into input mode, reload it to the shape it loads in, and
+    /// record the user's clicks on the page's own view toggles until Esc (see CellHost.ViewMemory).
+    /// </summary>
+    private void RememberPageLayout(int index)
+    {
+        var cell = CellAt(index);
+        if (cell is null || cell.Config.Kind != CellKind.Browser) return;
+        var answer = ShowMessage(
+            L.T("이 셀을 크게 열고, 페이지를 처음 열릴 때의 모양으로 다시 불러옵니다.\n\n" +
+                "사이트의 '전체 보기', '메뉴 숨기기' 같은 버튼을 평소처럼 누른 다음 Esc를 누르세요.\n" +
+                "누른 버튼을 기억해 두었다가 새로 고침하거나 다시 켤 때마다 같은 모양으로 맞춥니다.\n\n" +
+                "다른 페이지로 가는 링크와 입력 칸은 기억하지 않습니다. 이미 그 모양이면 다시 누르지 않습니다.",
+                "The cell opens full size and the page reloads in the shape it first loads in.\n\n" +
+                "Click the site's own buttons such as \"full view\" or \"hide menu\" as you normally would, then press Esc.\n" +
+                "Those clicks are remembered and replayed after every reload and restart.\n\n" +
+                "Links to other pages and input fields are not recorded. A step already in place is not clicked again."),
+            L.T("화면 모양 기억하기", "Remember page layout"),
+            MessageBoxButtons.OKCancel, MessageBoxIcon.Information);
+        if (answer != DialogResult.OK) return;
+
+        if (_zoomed != index) ActivateCell(index);
+        else if (!_interactive) SetInteractive(true);
+        if (_zoomed != index || !_interactive) return;
+        cell.BeginViewRecording();
+    }
+
+    /// <summary>
+    /// Show the cell a sign-in: zoom it into input mode and watch the user sign in once, until Esc
+    /// (see CellHost.AutoLogin).
+    /// </summary>
+    private void SetUpAutoLogin(int index)
+    {
+        var cell = CellAt(index);
+        if (cell is null || cell.Config.Kind != CellKind.Browser) return;
+        var answer = ShowMessage(
+            L.T("이 셀을 크게 엽니다. 평소처럼 아이디와 비밀번호를 넣고 로그인해서, 로그인이 된 것을 확인한 다음 Esc를 누르세요.\n" +
+                "이미 로그인되어 있다면 사이트에서 먼저 로그아웃한 뒤 다시 로그인하세요.\n\n" +
+                "그다음부터는 이 셀에 로그인 화면이 나오면(프로그램을 다시 켰을 때, 로그인이 풀렸을 때) 같은 방법으로 알아서 로그인합니다. " +
+                "같은 사이트를 보여주는 다른 셀들도 이 셀이 로그인하면 함께 원래 화면으로 돌아갑니다.\n\n" +
+                "비밀번호는 이 PC의 지금 Windows 사용자만 풀 수 있게 암호화해서 저장합니다.\n" +
+                "계정이 잠기지 않도록, 로그인에 실패하면 30분 뒤에 한 번만 다시 해 보고 두 번 실패하면 멈춥니다. 멈춘 셀은 메뉴의 \"자동 로그인 다시 시도\"로 다시 시작합니다.",
+                "The cell opens full size. Sign in with your ID and password as usual, check that you are signed in, then press Esc.\n" +
+                "If you are already signed in, sign out on the site first, then sign in again.\n\n" +
+                "From then on, whenever the sign-in page appears in this cell (after a restart, or when the session ends) it signs in the same way by itself. " +
+                "Other cells showing the same site go back to their pages once this cell has signed in.\n\n" +
+                "The password is stored encrypted so that only the current Windows user on this PC can read it.\n" +
+                "So that the account is not locked, a failed sign-in is tried once more after 30 minutes, and two failures stop it; \"Retry automatic sign-in\" in the cell menu starts it again."),
+            L.T("자동 로그인 설정", "Set up automatic sign-in"),
+            MessageBoxButtons.OKCancel, MessageBoxIcon.Information);
+        if (answer != DialogResult.OK) return;
+
+        if (_zoomed != index) ActivateCell(index);
+        else if (!_interactive) SetInteractive(true);
+        if (_zoomed != index || !_interactive) return;
+        cell.BeginLoginRecording();
+    }
+
+    private void RemoveAutoLogin(int index)
+    {
+        var cell = CellAt(index);
+        if (cell is null || !cell.HasAutoLogin) return;
+        cell.ClearAutoLogin();
+        ShowBanner(L.T($"셀 {index + 1} 자동 로그인을 지웠습니다", $"Cell {index + 1}: automatic sign-in removed"));
+    }
+
+    private void ForgetPageLayout(int index)
+    {
+        var cell = CellAt(index);
+        if (cell is null || cell.ViewStepCount == 0) return;
+        cell.ClearViewSteps();
+        ShowBanner(L.T($"셀 {index + 1} 화면 모양 기억을 지웠습니다", $"Cell {index + 1}: page layout forgotten"));
     }
 
     private void ToggleLiveInGrid(int index)
