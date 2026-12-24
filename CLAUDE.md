@@ -221,6 +221,42 @@ only one the cell was *sent* to (not `IsUserInitiated`) arms a single return to 
 non-login page, so a failing login costs a login screen, never a navigation loop. A two-step
 login (ID page, then password page) is not recognised.
 
+**Automatic sign-in is recorded, not configured** (`Controls/CellHost.AutoLogin.cs`). "Set up
+automatic sign-in…" zooms the cell into input mode and injects a recorder; the user signs in once
+and presses Esc. The recorder reports at the Enter key or the button press — before the page's
+own handler can encrypt or clear the field — the text fields before the password (ID, company
+code), ticked checkboxes, and the button (or Enter); the host keeps it only once the form has
+stayed gone for a few checks (`ChecksToConfirm`: a new page or address counts quickly, a form the
+page merely hid never counts — pages hide theirs while checking the password). The password is
+stored with DPAPI for the current Windows user (`Services/Secrets.cs`), and the whole record is
+bound to the origin the form was on — single sign-on hosts included — so it is never typed into
+another site. Recording it again replaces every cell's copy of that account (`AdoptAutoLogin`).
+After every main-document load `AutoLoginAsync` looks for that form (`match`: the recorded path,
+or the recorded fields), fills it through the prototype value setter (React and friends track
+values), and sends it the way the user did; Enter is a trusted DevTools key, with a script Enter
+(keyCode patched back to 13) as a fallback for a view that did not hear it. Success is judged the
+way the user would: the form stays gone *and* the cell gets back to the page it was sent away
+from (`_returnTo`) — an error page without a form only looks signed in, and the return exposes it.
+
+Failing safely is the point, because a wall restarted with a stale password must not lock the
+account. `LoginGate` lets one cell per account (origin + ID) sign in at a time; a failure — the
+form coming back, or the cell back at the form within 10 minutes of its own sign-in — holds the
+account for 30 minutes, and two within 12 hours stop it until the user retries or records again.
+A stop is written to the records (`AutoLogin.Stopped`) so a restart does not try again, and a
+success does not wipe failures, or a sign-in that keeps being undone would retry forever.
+
+One sign-in brings back every cell of the site: `SignedIn` (raised by `CheckLoginAsync` when a
+cell gets past a sign-in page it was sent to, by hand or by itself) has `MainForm` call
+`FollowSignIn` on the cells of the same profile — they share its cookies — and those waiting on
+that origin's sign-in page go back to their pages (`_reloadTo` defers it for sleeping cells). The
+cell's default script dialogs are off (`SyncScriptDialogs`, effective from the next load): within
+45s of a sign-in the page's alerts and confirms are answered OK ("end the other session?"),
+except a confirm about changing or updating something; "leave this page?" is accepted on a cell
+nobody is working in; otherwise `MainForm.OnCellScriptDialog` shows them through `RunModal`.
+`RefreshStillAsync` waits for the sign-in and the return (`WaitForPageWorkAsync`) so a still
+picture is never of the sign-in form. Limits: the top document only, no two-step (ID page, then
+password page) forms, no OTP/certificate/keyboard-security logins.
+
 **Merged cells belong to positions, not content — spreadsheet-style.** `GridPreset.Merges` lists
 blocks of grid positions shown as one cell; `Cells` still holds one config per position. The
 top-left position is the one that shows and `Relayout` stretches it from its first column's left

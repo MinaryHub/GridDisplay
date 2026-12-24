@@ -1,3 +1,4 @@
+using System.Text.Json;
 using GridDisplay.Interop;
 using GridDisplay.Models;
 using GridDisplay.Services;
@@ -119,6 +120,10 @@ public sealed partial class CellHost : Panel
     private string _goodUrl = string.Empty;
     /// <summary>Set when the site sent the cell to a login page; cleared once it has gone back.</summary>
     private string? _returnTo;
+    /// <summary>Origin of the sign-in page that armed <see cref="_returnTo"/>.</summary>
+    private string _returnFrom = string.Empty;
+    /// <summary>Where the next deferred reload should go instead of reloading (see FollowSignIn).</summary>
+    private string? _reloadTo;
 
     /// <summary>Converted session cookies are given this long; Chromium caps expiry at 400 days.</summary>
     private static readonly TimeSpan SignedInLifetime = TimeSpan.FromDays(400);
@@ -378,6 +383,7 @@ public sealed partial class CellHost : Panel
         _netRetryAttempts = 0;
         _refreshTimer.Stop();
         _needsReload = false;
+        _reloadTo = null;
         HasFault = false;
         IsProgramClosed = false;
 
@@ -440,6 +446,7 @@ public sealed partial class CellHost : Panel
             bool wasKeepAlive = Config.PreventLogout;
             Config = updated;
             SyncKeepAlive();
+            SyncScriptDialogs();
             SyncRefreshTimer();
             // A still cell sleeps unless it keeps a session alive (see Freeze); follow the switch
             // both ways, or a page stays asleep with keep-alive on, or awake with it off.
@@ -562,6 +569,9 @@ public sealed partial class CellHost : Panel
 
     private async Task StartBrowserAsync(CellConfig config, CancellationToken ct)
     {
+        // Known to the sign-in gate before any cell can try: a stop recorded on this cell's copy
+        // must hold back every cell of the account, whichever reaches its sign-in page first.
+        if (config.AutoLogin is { } login) LoginGate.Track(login);
         var view = new WebView2
         {
             Dock = DockStyle.Fill,
@@ -619,6 +629,9 @@ public sealed partial class CellHost : Panel
         core.Settings.IsStatusBarEnabled = false;
         core.Settings.AreBrowserAcceleratorKeysEnabled = true;
         core.Settings.IsSwipeNavigationEnabled = false;
+        // Off only for a cell that signs in by itself; see SyncScriptDialogs.
+        core.Settings.AreDefaultScriptDialogsEnabled = config.AutoLogin is null;
+        core.ScriptDialogOpening += (_, e) => OnScriptDialog(e);
 
         // Popups stay inside the cell — nothing escapes the grid as a floating window.
         core.NewWindowRequested += (_, e) =>
@@ -670,6 +683,7 @@ public sealed partial class CellHost : Panel
             _navUserInitiated = e.IsUserInitiated;
             // A replay belongs to the page it started on.
             _replayGen++;
+            _navCount++;
         };
         core.NavigationCompleted += (_, e) =>
         {
@@ -900,8 +914,81 @@ public sealed partial class CellHost : Panel
     public void SetTakingInput(bool taking)
     {
         _takingInput = taking;
-        // Recording a page layout lasts exactly as long as the cell has the user's input.
-        if (!taking) EndViewRecording();
+        // A recording lasts exactly as long as the cell has the user's input.
+        if (taking) return;
+        EndViewRecording();
+        EndLoginRecording();
+    }
+
+    /// <summary>
+    /// A main document finished loading: put back what the page itself forgets — the sign-in
+    /// first, the layout of whatever page that lands on after.
+    /// </summary>
+    private void OnPageLoaded()
+    {
+        LoginOnPageLoaded();
+        ViewOnPageLoaded();
+    }
+
+    /// <summary>A suspended page runs again; finish what its sleep cut short.</summary>
+    private void OnPageResumed()
+    {
+        LoginOnPageResumed();
+        ViewOnPageResumed();
+    }
+
+    /// <summary>
+    /// For a still picture: wait until the page is in its final shape — signed in, back on the page
+    /// it was sent away from, its layout put back — within reason.
+    /// </summary>
+    private async Task WaitForPageWorkAsync()
+    {
+        var until = DateTime.UtcNow + TimeSpan.FromSeconds(90);
+        while (DateTime.UtcNow < until)
+        {
+            var pending = new[] { _autoLoginTask, _replayTask }.OfType<Task>().Where(t => !t.IsCompleted).ToArray();
+            if (pending.Length == 0)
+            {
+                if (!_navigating && !_loginInFlight) return;
+                await Task.Delay(250).ConfigureAwait(true);
+                continue;
+            }
+            await Task.WhenAny(Task.WhenAll(pending), Task.Delay(500)).ConfigureAwait(true);
+        }
+    }
+
+    /// <summary>Messages from the page's recorders. Only listened to while one is recording.</summary>
+    private void OnWebMessage(CoreWebView2WebMessageReceivedEventArgs e)
+    {
+        if (!_recordingView && !_recordingLogin) return;
+        try
+        {
+            using var doc = JsonDocument.Parse(e.WebMessageAsJson);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("gd", out var kind)) return;
+            // The origin comes from the browser's own record of the sender, never from the message.
+            switch (kind.GetString())
+            {
+                case "view-step": OnViewStepMessage(root, e.Source); break;
+                case "login": OnLoginMessage(root, e.Source); break;
+            }
+        }
+        catch { }
+    }
+
+    private static string MessageString(JsonElement o, string name) =>
+        o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? (v.GetString() ?? string.Empty) : string.Empty;
+
+    private static bool MessageBool(JsonElement o, string name) =>
+        o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.True;
+
+    private static List<string> MessageList(JsonElement o, string name)
+    {
+        var list = new List<string>();
+        if (o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Array)
+            foreach (var item in v.EnumerateArray())
+                if (item.ValueKind == JsonValueKind.String && item.GetString() is { Length: > 0 and <= 600 } s) list.Add(s);
+        return list;
     }
 
     private void SyncKeepAlive()
@@ -1095,6 +1182,7 @@ public sealed partial class CellHost : Panel
             if (_returnTo is null && !userInitiated && !SameAddress(_goodUrl, url))
             {
                 _returnTo = _goodUrl;
+                _returnFrom = OriginOf(url);
                 Services.HealthMonitor.Event($"Cell {Index + 1} sent to a sign-in page · will return after sign-in");
             }
             return;
@@ -1103,6 +1191,8 @@ public sealed partial class CellHost : Panel
         if (_returnTo is { } target)
         {
             _returnTo = null;
+            // Past the sign-in page, by hand or by itself: cells of the same profile can follow.
+            SignedIn?.Invoke(this, _returnFrom);
             if (!SameAddress(target, url))
             {
                 Services.HealthMonitor.Event($"Cell {Index + 1} signed in · returning to the original page");
@@ -1170,6 +1260,15 @@ public sealed partial class CellHost : Panel
         return title + url;
     }
 
+    /// <summary>Reload — or go where another cell's sign-in said this one should be (FollowSignIn).</summary>
+    private void ReloadPage(WebView2 web)
+    {
+        var to = _reloadTo;
+        _reloadTo = null;
+        if (to is null) web.CoreWebView2.Reload();
+        else web.CoreWebView2.Navigate(NormalizeUrl(to));
+    }
+
     public void Reload()
     {
         // Asleep behind a zoom: leave it. It is refreshed when it is back in view.
@@ -1204,7 +1303,7 @@ public sealed partial class CellHost : Panel
             if (_needsReload && _web is not null && _webReady)
             {
                 _needsReload = false;
-                try { _web.CoreWebView2.Reload(); } catch { }
+                try { ReloadPage(_web); } catch { }
             }
             return;
         }
@@ -1297,7 +1396,7 @@ public sealed partial class CellHost : Panel
             if (reload)
             {
                 _loadWaiter = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                try { web.CoreWebView2.Reload(); }
+                try { ReloadPage(web); }
                 catch
                 {
                     _loadWaiter = null;
@@ -1312,8 +1411,9 @@ public sealed partial class CellHost : Panel
                 FinishFailedStillCapture(gen, web);
                 return;
             }
-            // The picture should show the page in the shape it was left in, not the one it loads in.
-            await WaitForViewReplayAsync().ConfigureAwait(true);
+            // The picture should show the page signed in and in the shape it was left in, not the
+            // sign-in form or the shape it loads in.
+            await WaitForPageWorkAsync().ConfigureAwait(true);
             await Task.Delay(settleMs).ConfigureAwait(true);
             if (gen != _stillGen || !_stillWanted || web != _web) return;
             // Hidden while it settled: a hidden page paints nothing, and a blank picture would
@@ -1512,7 +1612,9 @@ public sealed partial class CellHost : Panel
         _frames.Clear();
         _returnTo = null;
         _needsReload = false;
+        _reloadTo = null;
         ResetViewMemory();
+        ResetLoginState();
         _stillTimer.Stop();
         _stillGen++;
         // _stillWanted is the wall's wish, not the content's state, so it outlives a restart of

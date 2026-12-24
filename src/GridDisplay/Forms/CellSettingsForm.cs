@@ -37,6 +37,8 @@ public sealed class CellSettingsForm : Form
     private double _zoomScale;
     /// <summary>Recorded view toggles: not on the form, carried so saving it keeps them.</summary>
     private readonly List<ViewStep> _viewSteps;
+    /// <summary>Automatic sign-in: not on the form either (it is set up from the cell menu).</summary>
+    private readonly AutoLogin? _autoLogin;
     private readonly Label _userZoom = new() { AutoSize = false, ForeColor = SystemColors.GrayText, TextAlign = ContentAlignment.MiddleRight };
     private readonly Button _resetZoom = new() { Text = L.T("원래대로", "Reset") };
 
@@ -66,6 +68,7 @@ public sealed class CellSettingsForm : Form
         _originalUrl = config.Url ?? string.Empty;
         _zoomScale = config.ZoomScale;
         _viewSteps = config.ViewSteps ?? new List<ViewStep>();
+        _autoLogin = config.AutoLogin;
 
         Text = L.T($"셀 {cellIndex + 1} 설정", $"Cell {cellIndex + 1} settings");
         StartPosition = FormStartPosition.CenterParent;
@@ -407,6 +410,7 @@ public sealed class CellSettingsForm : Form
             ReturnAfterLogin = _returnAfterLogin.Checked,
             LiveInGrid = _liveInGrid.Checked,
             ViewSteps = kind == CellKind.Browser ? _viewSteps : new List<ViewStep>(),
+            AutoLogin = kind == CellKind.Browser ? _autoLogin : null,
             ExecutablePath = _exe.Text.Trim(),
             Arguments = _args.Text.Trim(),
             WorkingDirectory = _workDir.Text.Trim(),

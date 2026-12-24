@@ -223,7 +223,7 @@ public sealed partial class CellHost
               }, 450);
             }, true);
           }
-          window.__gdView = { probe: probe, click: click, record: record };
+          window.__gdView = { probe: probe, click: click, record: record, sel: sel, label: label, shown: shown };
         })();
         """;
 
@@ -321,14 +321,13 @@ public sealed partial class CellHost
         _replayIncomplete = false;
     }
 
-    /// <summary>A main document finished loading.</summary>
-    private void OnPageLoaded()
+    private void ViewOnPageLoaded()
     {
         if (_recordingView) InstallRecorder();
         else StartViewReplay();
     }
 
-    private void OnPageResumed()
+    private void ViewOnPageResumed()
     {
         if (!_replayIncomplete) return;
         _replayIncomplete = false;
@@ -346,13 +345,6 @@ public sealed partial class CellHost
     {
         if (ViewStepCount == 0 || _recordingView) return;
         _replayTask = ReplayViewAsync(++_replayGen);
-    }
-
-    /// <summary>For a still picture: wait until the layout has been put back, within reason.</summary>
-    private async Task WaitForViewReplayAsync()
-    {
-        if (_replayTask is not { IsCompleted: false } replay) return;
-        await Task.WhenAny(replay, Task.Delay(ViewFindTimeout + TimeSpan.FromSeconds(5))).ConfigureAwait(true);
     }
 
     private async Task ReplayViewAsync(int gen)
@@ -434,45 +426,22 @@ public sealed partial class CellHost
     }
 
     /// <summary>A click the page reported while recording.</summary>
-    private void OnWebMessage(CoreWebView2WebMessageReceivedEventArgs e)
+    private void OnViewStepMessage(JsonElement root, string source)
     {
         if (!_recordingView) return;
-        ViewStep step;
-        bool leftFullScreen;
-        try
+        var step = new ViewStep
         {
-            using var doc = JsonDocument.Parse(e.WebMessageAsJson);
-            var root = doc.RootElement;
-            if (root.ValueKind != JsonValueKind.Object
-                || !root.TryGetProperty("gd", out var kind) || kind.GetString() != "view-step") return;
-            step = new ViewStep
-            {
-                // From the browser's own record of the sender, not from anything the page says.
-                Origin = OriginOf(e.Source),
-                Selector = Str(root, "sel"),
-                Text = Str(root, "text"),
-                On = List(root, "on"),
-                Off = List(root, "off"),
-                FullScreen = Bool(root, "fs"),
-            };
-            leftFullScreen = Bool(root, "fsOut");
-        }
-        catch { return; }
+            // From the browser's own record of the sender, not from anything the page says.
+            Origin = OriginOf(source),
+            Selector = MessageString(root, "sel"),
+            Text = MessageString(root, "text"),
+            On = MessageList(root, "on"),
+            Off = MessageList(root, "off"),
+            FullScreen = MessageBool(root, "fs"),
+        };
+        bool leftFullScreen = MessageBool(root, "fsOut");
         if (step.Origin.Length == 0 || step.Selector.Length == 0 && step.Text.Length == 0) return;
         AddRecordedStep(step, leftFullScreen);
-
-        static string Str(JsonElement o, string name) =>
-            o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? (v.GetString() ?? string.Empty) : string.Empty;
-        static bool Bool(JsonElement o, string name) =>
-            o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.True;
-        static List<string> List(JsonElement o, string name)
-        {
-            var list = new List<string>();
-            if (o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Array)
-                foreach (var item in v.EnumerateArray())
-                    if (item.ValueKind == JsonValueKind.String && item.GetString() is { Length: > 0 and <= 200 } s) list.Add(s);
-            return list;
-        }
     }
 
     /// <summary>
